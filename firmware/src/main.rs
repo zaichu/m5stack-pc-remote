@@ -700,6 +700,16 @@ fn handle_touch_action(
                         )?;
                         return Ok(LoopAction::Continue);
                     }
+                    *toast_text = Some(toast_expiry::SENDING_TEXT.to_string());
+                    *toast_at = Instant::now();
+                    refresh_current_screen(
+                        display,
+                        &with_toast(status, toast_text),
+                        screen,
+                        app_config,
+                        clock_minute,
+                        calendar_day,
+                    )?;
                     let (toast, report) = match net::send_wake_on_lan(
                         &app_config.pc_mac_address,
                         settings.wol_port(),
@@ -785,6 +795,15 @@ fn handle_touch_action(
                         return Ok(LoopAction::Continue);
                     }
                     let pc_ip_address = settings.pc_ip_address();
+                    *screen = Screen::Main;
+                    *toast_text = Some(toast_expiry::SENDING_TEXT.to_string());
+                    *toast_at = Instant::now();
+                    refresh_main(
+                        display,
+                        &with_toast(status, toast_text),
+                        app_config,
+                        clock_minute,
+                    )?;
                     let (toast, report) = match bridge_client::send_command(
                         action,
                         app_config.as_ref(),
@@ -801,7 +820,10 @@ fn handle_touch_action(
                         Err(e) => {
                             println!("bridge command failed: {e}");
                             (
-                                "Command failed".to_string(),
+                                toast_expiry::send_failed_text(
+                                    toast_expiry::is_bridge_unreachable(&e.to_string()),
+                                )
+                                .to_string(),
                                 bridge_client::failed_text(action),
                             )
                         }

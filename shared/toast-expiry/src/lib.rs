@@ -6,6 +6,48 @@ pub fn is_expired(has_toast: bool, elapsed: Duration) -> bool {
     has_toast && elapsed >= TOAST_TTL
 }
 
+pub const SENDING_TEXT: &str = "Sending...";
+pub const BRIDGE_UNREACHABLE_TEXT: &str = "Bridge unreachable";
+pub const COMMAND_FAILED_TEXT: &str = "Command failed";
+
+pub fn send_failed_text(bridge_unreachable: bool) -> &'static str {
+    if bridge_unreachable {
+        BRIDGE_UNREACHABLE_TEXT
+    } else {
+        COMMAND_FAILED_TEXT
+    }
+}
+
+pub fn is_bridge_unreachable(error: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "unreachable",
+        "refused",
+        "timed out",
+        "timeout",
+        "no route to host",
+        "broken pipe",
+        "reset by peer",
+        "failed to connect",
+        "connection reset",
+    ];
+    let haystack = error.as_bytes();
+    MARKERS
+        .iter()
+        .any(|marker| contains_case_insensitive(haystack, marker.as_bytes()))
+}
+
+fn contains_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle.iter())
+            .all(|(hay, ndl)| hay.to_ascii_lowercase() == *ndl)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -49,6 +91,59 @@ mod tests {
             Duration::MAX,
         ] {
             assert!(!is_expired(false, elapsed));
+        }
+    }
+
+    #[test]
+    fn sending_text_is_short_ascii_and_distinct_from_results() {
+        assert!(SENDING_TEXT.is_ascii());
+        assert!(SENDING_TEXT.len() <= 16);
+        assert_ne!(SENDING_TEXT, COMMAND_FAILED_TEXT);
+        assert_ne!(SENDING_TEXT, BRIDGE_UNREACHABLE_TEXT);
+    }
+
+    #[test]
+    fn failed_texts_are_short_ascii_and_distinct() {
+        for text in [COMMAND_FAILED_TEXT, BRIDGE_UNREACHABLE_TEXT] {
+            assert!(text.is_ascii());
+            assert!(text.len() <= 24);
+        }
+        assert_ne!(COMMAND_FAILED_TEXT, BRIDGE_UNREACHABLE_TEXT);
+    }
+
+    #[test]
+    fn send_failed_text_selects_bridge_or_generic() {
+        assert_eq!(send_failed_text(true), BRIDGE_UNREACHABLE_TEXT);
+        assert_eq!(send_failed_text(false), COMMAND_FAILED_TEXT);
+    }
+
+    #[test]
+    fn detects_connection_level_failures_as_bridge_unreachable() {
+        for error in [
+            "connection refused",
+            "Connection Refused",
+            "connection reset by peer",
+            "request timed out",
+            "Request Timeout",
+            "network unreachable",
+            "No route to host",
+            "broken pipe",
+            "failed to connect to host",
+        ] {
+            assert!(is_bridge_unreachable(error), "{error}");
+        }
+    }
+
+    #[test]
+    fn keeps_non_connection_failures_as_generic() {
+        for error in [
+            "",
+            "system clock is not NTP-synced yet",
+            "invalid signature",
+            "invalid PC_MAC_ADDRESS",
+            "Command rejected (500)",
+        ] {
+            assert!(!is_bridge_unreachable(error), "{error}");
         }
     }
 }
