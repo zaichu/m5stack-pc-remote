@@ -12,24 +12,27 @@ pub fn suspend() -> anyhow::Result<()> {
 }
 
 /// スリープへ移行する。成功時はPCがスリープするため戻らないことがある。
-#[cfg(all(not(test), windows))]
+#[cfg(not(test))]
 pub fn suspend() -> anyhow::Result<()> {
-    enable_shutdown_privilege()?;
-    // hibernate=false, force=false, disable_wake_event=false。
-    // 休止ではなくスリープになることは実機確認済み。
-    let ok = unsafe { windows_sys::Win32::System::Power::SetSuspendState(false, false, false) };
-    if !ok {
-        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-        anyhow::bail!("SetSuspendState failed: GetLastError={err}");
+    if !crate::power::real_power_allowed() {
+        anyhow::bail!("refusing to call SetSuspendState without explicit startup permission");
     }
-    Ok(())
-}
-
-/// 開発ホスト(Linux/CI)では `shutdown.exe` が無いのと同じく失敗扱いにする。
-/// 呼び出し側(`power.rs`)の既存のexecutor失敗の仕組みに乗せる。
-#[cfg(all(not(test), not(windows)))]
-pub fn suspend() -> anyhow::Result<()> {
-    anyhow::bail!("sleep is only supported on Windows")
+    #[cfg(windows)]
+    {
+        enable_shutdown_privilege()?;
+        // hibernate=false, force=false, disable_wake_event=false。
+        // 休止ではなくスリープになることは実機確認済み。
+        let ok = unsafe { windows_sys::Win32::System::Power::SetSuspendState(false, false, false) };
+        if !ok {
+            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            anyhow::bail!("SetSuspendState failed: GetLastError={err}");
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("sleep is only supported on Windows")
+    }
 }
 
 #[cfg(test)]

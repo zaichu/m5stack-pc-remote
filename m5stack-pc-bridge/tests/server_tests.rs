@@ -2,9 +2,21 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use m5stack_pc_bridge::{app_config::AgentConfig, audit_log, server::router};
+use m5stack_pc_bridge::{
+    app_config::AgentConfig,
+    audit_log,
+    power::{PowerAction, accepted_sleep_result},
+    server::{PowerExecutor, router, router_with_power},
+};
 use pc_remote_signing::sign_request as sign_request_result;
 use serde_json::Value;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use time::OffsetDateTime;
 use tower::ServiceExt;
 
@@ -539,11 +551,19 @@ async fn sleep_returns_500_when_audit_log_is_unwritable() {
     );
 }
 
-#[cfg(not(windows))]
 #[tokio::test]
 async fn reboot_returns_500_when_power_execution_fails() {
     let _audit_guard = AUDIT_PATH_LOCK.lock().await;
-    let app = router(config_nondry());
+    let calls: Arc<Mutex<Vec<(PowerAction, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let power: PowerExecutor = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |action, dry_run| {
+            calls.lock().unwrap().push((action, dry_run));
+            Err(anyhow::anyhow!("simulated power failure"))
+        })
+    };
+    let paths = m5stack_pc_bridge::firmware::FirmwarePaths::from_exe_dir();
+    let app = router_with_power(config_nondry(), paths, power);
     let response = app
         .oneshot(signed_post(
             "/reboot",
@@ -560,13 +580,26 @@ async fn reboot_returns_500_when_power_execution_fails() {
         body.contains("power command failed"),
         "power failure should map to 500: {body:?}"
     );
+    assert_eq!(*calls.lock().unwrap(), vec![(PowerAction::Reboot, false)]);
 }
 
-#[cfg(not(windows))]
 #[tokio::test]
 async fn sleep_nondry_returns_accepted_without_blocking() {
     let _audit_guard = AUDIT_PATH_LOCK.lock().await;
-    let app = router(config_nondry());
+    let audit_path = audit_log::path();
+    let before = std::fs::read_to_string(&audit_path).unwrap_or_default();
+    let invoked = Arc::new(AtomicBool::new(false));
+    let power: PowerExecutor = {
+        let invoked = Arc::clone(&invoked);
+        Arc::new(move |action, dry_run| {
+            assert_eq!(action, PowerAction::Sleep);
+            assert!(!dry_run);
+            invoked.store(true, Ordering::SeqCst);
+            Ok(accepted_sleep_result(false))
+        })
+    };
+    let paths = m5stack_pc_bridge::firmware::FirmwarePaths::from_exe_dir();
+    let app = router_with_power(config_nondry(), paths, power);
     let response = app
         .oneshot(signed_post(
             "/sleep",
@@ -582,6 +615,21 @@ async fn sleep_nondry_returns_accepted_without_blocking() {
     assert_eq!(json["action"], "sleep");
     assert_eq!(json["dry_run"], false);
     assert_eq!(json["result"], "accepted");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let after = std::fs::read_to_string(&audit_path).unwrap_or_default();
+        let appended = after.get(before.len()..).unwrap_or(&after);
+        if appended.contains("action=sleep") && appended.contains("result=ok") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background sleep executor did not finish: {appended:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(invoked.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

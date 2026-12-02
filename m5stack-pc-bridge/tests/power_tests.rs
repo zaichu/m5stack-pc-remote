@@ -1,8 +1,24 @@
 use anyhow::anyhow;
 use m5stack_pc_bridge::power::{
-    PowerAction, accepted_sleep_result, run_power_action_with_executor,
+    PowerAction, accepted_sleep_result, run_power_action, run_power_action_with_executor,
     run_power_action_with_executors,
 };
+
+#[test]
+fn real_power_action_refuses_without_startup_permission() {
+    for action in [
+        PowerAction::Reboot,
+        PowerAction::Shutdown,
+        PowerAction::Sleep,
+    ] {
+        let err = run_power_action(action, false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("without explicit startup permission"),
+            "{action:?}: {err:?}"
+        );
+    }
+}
 
 #[test]
 fn dry_run_does_not_execute_shutdown_command() {
