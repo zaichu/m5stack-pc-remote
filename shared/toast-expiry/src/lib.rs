@@ -29,7 +29,15 @@ pub fn is_bridge_unreachable(error: &str) -> bool {
         "reset by peer",
         "failed to connect",
         "connection reset",
+        "esp_err_http",
+        "esp_fail",
+        "esp_err_timeout",
+        "esp_err_tcp_transport",
+        "unknown error",
     ];
+    if error.eq_ignore_ascii_case("error") {
+        return true;
+    }
     let haystack = error.as_bytes();
     MARKERS
         .iter()
@@ -129,6 +137,18 @@ mod tests {
             "No route to host",
             "broken pipe",
             "failed to connect to host",
+            "ESP_ERR_HTTP_CONNECT",
+            "ESP_ERR_HTTP_EAGAIN",
+            "ESP_ERR_HTTP_FETCH_HEADER",
+            "ESP_ERR_HTTP_WRITE_DATA",
+            "ESP_ERR_HTTP_CONNECTING",
+            "ESP_ERR_HTTP_CONNECTION_CLOSED",
+            "ESP_ERR_HTTP_INVALID_TRANSPORT",
+            "ESP_FAIL",
+            "ESP_ERR_TIMEOUT",
+            "ESP_ERR_TCP_TRANSPORT_CONNECTION_TIMEOUT",
+            "UNKNOWN ERROR",
+            "ERROR",
         ] {
             assert!(is_bridge_unreachable(error), "{error}");
         }
