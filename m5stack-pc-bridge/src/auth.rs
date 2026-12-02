@@ -53,7 +53,8 @@ impl NonceStore {
         if self.seen.len().is_multiple_of(100) || self.seen.len() >= Self::MAX_ENTRIES {
             self.evict_expired(now.unix_timestamp(), ttl_seconds);
         }
-        if nonce.len() > Self::MAX_NONCE_LEN
+        if nonce.is_empty()
+            || nonce.len() > Self::MAX_NONCE_LEN
             || !nonce
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')

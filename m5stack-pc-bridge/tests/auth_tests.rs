@@ -493,3 +493,117 @@ fn rejects_overlong_nonce_at_verify_request() {
 
     assert_eq!(err, AuthError::Replay);
 }
+
+#[test]
+fn rejects_empty_nonce_at_verify_request() {
+    let cfg = config();
+    let store = NonceStore::default();
+    let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    let body = b"{}";
+    let signature = sign_request(
+        &cfg.secret,
+        "POST",
+        "/reboot",
+        now.unix_timestamp(),
+        "",
+        body,
+    );
+
+    let err = verify_request(
+        &cfg,
+        &store,
+        "POST",
+        "/reboot",
+        now.unix_timestamp(),
+        "",
+        body,
+        &signature,
+        now,
+    )
+    .unwrap_err();
+
+    assert_eq!(err, AuthError::Replay);
+}
+
+#[test]
+fn rejects_whitespace_nonce_at_verify_request() {
+    let cfg = config();
+    let store = NonceStore::default();
+    let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    let body = b"{}";
+    let nonce = "has space";
+    let signature = sign_request(
+        &cfg.secret,
+        "POST",
+        "/reboot",
+        now.unix_timestamp(),
+        nonce,
+        body,
+    );
+
+    let err = verify_request(
+        &cfg,
+        &store,
+        "POST",
+        "/reboot",
+        now.unix_timestamp(),
+        nonce,
+        body,
+        &signature,
+        now,
+    )
+    .unwrap_err();
+
+    assert_eq!(err, AuthError::Replay);
+}
+
+#[test]
+fn negative_skew_clamps_to_zero() {
+    let cfg = config_with_skew(-10);
+    let store = NonceStore::default();
+    let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    let body = b"{}";
+    let signature = sign_request(
+        &cfg.secret,
+        "POST",
+        "/reboot",
+        now.unix_timestamp(),
+        "negative-skew-exact",
+        body,
+    );
+    verify_request(
+        &cfg,
+        &store,
+        "POST",
+        "/reboot",
+        now.unix_timestamp(),
+        "negative-skew-exact",
+        body,
+        &signature,
+        now,
+    )
+    .unwrap();
+
+    let off = now.unix_timestamp() + 1;
+    let signature = sign_request(
+        &cfg.secret,
+        "POST",
+        "/reboot",
+        off,
+        "negative-skew-off",
+        body,
+    );
+    let err = verify_request(
+        &cfg,
+        &store,
+        "POST",
+        "/reboot",
+        off,
+        "negative-skew-off",
+        body,
+        &signature,
+        now,
+    )
+    .unwrap_err();
+    assert_eq!(err, AuthError::TimestampSkew);
+}

@@ -1,3 +1,4 @@
+#[cfg(all(not(test), windows))]
 use std::process::Command;
 
 use serde::Serialize;
@@ -100,10 +101,32 @@ pub fn accepted_sleep_result(dry_run: bool) -> PowerResult {
     }
 }
 
+#[cfg(test)]
+fn execute_shutdown(_args: &[&str]) -> anyhow::Result<()> {
+    panic!("refusing to execute real shutdown.exe in test build");
+}
+
+#[cfg(all(not(test), not(windows)))]
+fn execute_shutdown(_args: &[&str]) -> anyhow::Result<()> {
+    anyhow::bail!("shutdown.exe is only supported on Windows")
+}
+
+#[cfg(all(not(test), windows))]
 fn execute_shutdown(args: &[&str]) -> anyhow::Result<()> {
     let status = Command::new("shutdown.exe").args(args).status()?;
     if !status.success() {
         anyhow::bail!("shutdown.exe exited with status {status}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "refusing to execute real shutdown.exe")]
+    fn test_build_never_reaches_real_shutdown() {
+        let _ = execute_shutdown(&["/r", "/t", "0"]);
+    }
 }

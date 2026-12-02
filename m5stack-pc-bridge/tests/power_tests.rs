@@ -32,6 +32,82 @@ fn non_dry_run_reports_executor_failure() {
 }
 
 #[test]
+fn reboot_passes_slash_r_to_shutdown_executor() {
+    let mut recorded: Vec<String> = Vec::new();
+    let mut suspend_called = false;
+
+    let result = run_power_action_with_executors(
+        PowerAction::Reboot,
+        false,
+        |args: &[&str]| {
+            recorded = args.iter().map(|s| (*s).to_string()).collect();
+            Ok(())
+        },
+        || {
+            suspend_called = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        recorded,
+        vec!["/r".to_string(), "/t".to_string(), "0".to_string()]
+    );
+    assert!(!suspend_called);
+    assert_eq!(result.action, "reboot");
+    assert_eq!(
+        result.command,
+        vec![
+            "shutdown.exe".to_string(),
+            "/r".to_string(),
+            "/t".to_string(),
+            "0".to_string()
+        ]
+    );
+    assert_eq!(result.result, "ok");
+    assert!(!result.dry_run);
+}
+
+#[test]
+fn shutdown_passes_slash_s_to_shutdown_executor() {
+    let mut recorded: Vec<String> = Vec::new();
+    let mut suspend_called = false;
+
+    let result = run_power_action_with_executors(
+        PowerAction::Shutdown,
+        false,
+        |args: &[&str]| {
+            recorded = args.iter().map(|s| (*s).to_string()).collect();
+            Ok(())
+        },
+        || {
+            suspend_called = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        recorded,
+        vec!["/s".to_string(), "/t".to_string(), "0".to_string()]
+    );
+    assert!(!suspend_called);
+    assert_eq!(result.action, "shutdown");
+    assert_eq!(
+        result.command,
+        vec![
+            "shutdown.exe".to_string(),
+            "/s".to_string(),
+            "/t".to_string(),
+            "0".to_string()
+        ]
+    );
+    assert_eq!(result.result, "ok");
+    assert!(!result.dry_run);
+}
+
+#[test]
 fn sleep_dry_run_does_not_call_suspend_executor() {
     let mut shutdown_called = false;
     let mut suspend_called = false;

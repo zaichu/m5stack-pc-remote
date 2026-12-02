@@ -1,4 +1,4 @@
-.PHONY: install install-hooks fmt fmt-check clippy test print-shared-crates print-workspaces crate-list-check agent-windows-build agent-check \
+.PHONY: install install-hooks fmt fmt-check clippy test pytest-scripts print-shared-crates print-workspaces crate-list-check agent-windows-build agent-check \
 	firmware-build firmware-rust-src-fix firmware-nvs-image firmware-package ota-readiness-check \
 	config-key-check agent-roles-check docs-consistency-check pr-issue-link-check secret-path-check secret-scan shell-syntax-check diff-check check git-pre-commit git-pre-push
 
@@ -11,7 +11,7 @@ install-hooks:
 # 持つ。shared/*へcrateを足したらこの変数へ1行足すだけで、fmt・clippy・test・
 # CIキャッシュ・抜け検査のすべてに反映される。firmware/はXtensa toolchainが要る
 # ため対象外。
-SHARED_CRATES := backlight battery battery-read calendar-update config-validation notify-stable online-state pc-remote-signing telegram-cursor toast-expiry wake-check
+SHARED_CRATES := backlight battery battery-read calendar-update config-validation notify-stable ntp-sync online-state pc-remote-signing status-labels telegram-cursor toast-expiry wake-check
 
 fmt:
 	cargo fmt --manifest-path m5stack-pc-bridge/Cargo.toml
@@ -42,6 +42,16 @@ test:
 	for c in $(SHARED_CRATES); do \
 		cargo test --manifest-path shared/$$c/Cargo.toml || exit 1; \
 	done
+
+pytest-scripts:
+	@if python3 -m pytest --version >/dev/null 2>&1; then \
+		python3 -m pytest scripts/tests -q; \
+	elif [ -n "$$CI" ]; then \
+		echo "ERROR: CIでは pytest が必須です。" >&2; \
+		exit 1; \
+	else \
+		echo "WARNING: pytest not found; skipping scripts/tests."; \
+	fi
 
 # CIのrust-cacheへ渡すworkspace一覧(CIがここから読む)。firmware/はCIに
 # Xtensa toolchainが無くビルドされないため含めない。
@@ -132,7 +142,7 @@ shell-syntax-check:
 		echo "WARNING: shellcheck not found; skipping lint (bash -n only)."; \
 	fi
 
-check: diff-check secret-path-check secret-scan config-key-check crate-list-check agent-roles-check docs-consistency-check shell-syntax-check agent-check firmware-build
+check: diff-check secret-path-check secret-scan config-key-check crate-list-check agent-roles-check docs-consistency-check shell-syntax-check agent-check pytest-scripts firmware-build
 
 git-pre-commit: fmt-check secret-path-check diff-check
 
