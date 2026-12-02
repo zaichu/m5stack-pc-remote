@@ -62,6 +62,9 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install pytest (scripts/tests for make check)
+        run: pip install pytest
+
       # scripts/scan-secrets.sh は gitleaks が無いと既知パターンのfallbackへ
       # 落ちる。CIでは必ず本体を通したいので明示的に入れる。バージョンを固定
       # するのは、ルール追加で既存PRが突然落ちるのを避けるため。更新は手動で行う。

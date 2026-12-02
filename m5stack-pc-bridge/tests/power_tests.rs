@@ -1,8 +1,24 @@
 use anyhow::anyhow;
 use m5stack_pc_bridge::power::{
-    PowerAction, accepted_sleep_result, run_power_action_with_executor,
+    PowerAction, accepted_sleep_result, run_power_action, run_power_action_with_executor,
     run_power_action_with_executors,
 };
+
+#[test]
+fn real_power_action_refuses_without_startup_permission() {
+    for action in [
+        PowerAction::Reboot,
+        PowerAction::Shutdown,
+        PowerAction::Sleep,
+    ] {
+        let err = run_power_action(action, false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("without explicit startup permission"),
+            "{action:?}: {err:?}"
+        );
+    }
+}
 
 #[test]
 fn dry_run_does_not_execute_shutdown_command() {
@@ -29,6 +45,82 @@ fn non_dry_run_reports_executor_failure() {
     .unwrap_err();
 
     assert!(err.to_string().contains("simulated shutdown.exe failure"));
+}
+
+#[test]
+fn reboot_passes_slash_r_to_shutdown_executor() {
+    let mut recorded: Vec<String> = Vec::new();
+    let mut suspend_called = false;
+
+    let result = run_power_action_with_executors(
+        PowerAction::Reboot,
+        false,
+        |args: &[&str]| {
+            recorded = args.iter().map(|s| (*s).to_string()).collect();
+            Ok(())
+        },
+        || {
+            suspend_called = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        recorded,
+        vec!["/r".to_string(), "/t".to_string(), "0".to_string()]
+    );
+    assert!(!suspend_called);
+    assert_eq!(result.action, "reboot");
+    assert_eq!(
+        result.command,
+        vec![
+            "shutdown.exe".to_string(),
+            "/r".to_string(),
+            "/t".to_string(),
+            "0".to_string()
+        ]
+    );
+    assert_eq!(result.result, "ok");
+    assert!(!result.dry_run);
+}
+
+#[test]
+fn shutdown_passes_slash_s_to_shutdown_executor() {
+    let mut recorded: Vec<String> = Vec::new();
+    let mut suspend_called = false;
+
+    let result = run_power_action_with_executors(
+        PowerAction::Shutdown,
+        false,
+        |args: &[&str]| {
+            recorded = args.iter().map(|s| (*s).to_string()).collect();
+            Ok(())
+        },
+        || {
+            suspend_called = true;
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        recorded,
+        vec!["/s".to_string(), "/t".to_string(), "0".to_string()]
+    );
+    assert!(!suspend_called);
+    assert_eq!(result.action, "shutdown");
+    assert_eq!(
+        result.command,
+        vec![
+            "shutdown.exe".to_string(),
+            "/s".to_string(),
+            "/t".to_string(),
+            "0".to_string()
+        ]
+    );
+    assert_eq!(result.result, "ok");
+    assert!(!result.dry_run);
 }
 
 #[test]

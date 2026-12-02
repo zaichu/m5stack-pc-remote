@@ -138,6 +138,16 @@ fn rejects_nonce_with_disallowed_characters() {
 }
 
 #[test]
+fn rejects_empty_nonce() {
+    let store = NonceStore::default();
+    let base = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    assert!(
+        !store.insert_once("", base.unix_timestamp(), base, 60),
+        "empty nonce should be rejected"
+    );
+}
+
+#[test]
 fn mixed_capacity_recovery_keeps_unexpired() {
     let store = NonceStore::default();
     let ttl_seconds: i64 = 60;

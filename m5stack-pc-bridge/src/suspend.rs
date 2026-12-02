@@ -6,28 +6,48 @@
 //! executor注入でテストし、このモジュールの実呼び出しは差し替える。
 
 /// スリープへ移行する。成功時はPCがスリープするため戻らないことがある。
-#[cfg(windows)]
+#[cfg(test)]
 pub fn suspend() -> anyhow::Result<()> {
-    enable_shutdown_privilege()?;
-    // hibernate=false, force=false, disable_wake_event=false。
-    // 休止ではなくスリープになることは実機確認済み。
-    let ok = unsafe { windows_sys::Win32::System::Power::SetSuspendState(false, false, false) };
-    if !ok {
-        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-        anyhow::bail!("SetSuspendState failed: GetLastError={err}");
-    }
-    Ok(())
+    panic!("refusing to call real SetSuspendState in test build");
 }
 
-/// 開発ホスト(Linux/CI)では `shutdown.exe` が無いのと同じく失敗扱いにする。
-/// 呼び出し側(`power.rs`)の既存のexecutor失敗の仕組みに乗せる。
-#[cfg(not(windows))]
+/// スリープへ移行する。成功時はPCがスリープするため戻らないことがある。
+#[cfg(not(test))]
 pub fn suspend() -> anyhow::Result<()> {
-    anyhow::bail!("sleep is only supported on Windows")
+    if !crate::power::real_power_allowed() {
+        anyhow::bail!("refusing to call SetSuspendState without explicit startup permission");
+    }
+    #[cfg(windows)]
+    {
+        enable_shutdown_privilege()?;
+        // hibernate=false, force=false, disable_wake_event=false。
+        // 休止ではなくスリープになることは実機確認済み。
+        let ok = unsafe { windows_sys::Win32::System::Power::SetSuspendState(false, false, false) };
+        if !ok {
+            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            anyhow::bail!("SetSuspendState failed: GetLastError={err}");
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        anyhow::bail!("sleep is only supported on Windows")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "refusing to call real SetSuspendState")]
+    fn test_build_never_reaches_real_suspend() {
+        let _ = suspend();
+    }
 }
 
 /// `SetSuspendState` の呼び出し前に必要な `SeShutdownPrivilege` を有効化する。
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn enable_shutdown_privilege() -> anyhow::Result<()> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
     use windows_sys::Win32::Security::{TOKEN_ADJUST_PRIVILEGES, TOKEN_QUERY};
@@ -52,7 +72,7 @@ fn enable_shutdown_privilege() -> anyhow::Result<()> {
     result
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn grant_enable(token: windows_sys::Win32::Foundation::HANDLE) -> anyhow::Result<()> {
     use windows_sys::Win32::Foundation::{GetLastError, LUID};
     use windows_sys::Win32::Security::{

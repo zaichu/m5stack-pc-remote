@@ -1,8 +1,27 @@
+#[cfg(all(not(test), windows))]
 use std::process::Command;
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 
 use crate::suspend;
+
+/// 本物の電源・スリープ実行の明示の許可。bridge本体の起動時(`serve`経由)に
+/// configのdry_run=falseを見て立てる。テストはserveを呼ばないため、
+/// テスト実行が本物のexecutorに届くことはない。
+static REAL_POWER_ALLOWED: AtomicBool = AtomicBool::new(false);
+
+pub fn allow_real_power_if_configured(dry_run: bool) {
+    if !dry_run {
+        REAL_POWER_ALLOWED.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) fn real_power_allowed() -> bool {
+    REAL_POWER_ALLOWED.load(Ordering::Relaxed)
+}
 
 /// 電源操作の識別子はwire protocolの一部なので `wake-check` が正本。
 /// bridge側は再エクスポートして使う。
@@ -100,10 +119,38 @@ pub fn accepted_sleep_result(dry_run: bool) -> PowerResult {
     }
 }
 
+#[cfg(test)]
+fn execute_shutdown(_args: &[&str]) -> anyhow::Result<()> {
+    panic!("refusing to execute real shutdown.exe in test build");
+}
+
+#[cfg(not(test))]
 fn execute_shutdown(args: &[&str]) -> anyhow::Result<()> {
-    let status = Command::new("shutdown.exe").args(args).status()?;
-    if !status.success() {
-        anyhow::bail!("shutdown.exe exited with status {status}");
+    if !real_power_allowed() {
+        anyhow::bail!("refusing to execute shutdown.exe without explicit startup permission");
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        let status = Command::new("shutdown.exe").args(args).status()?;
+        if !status.success() {
+            anyhow::bail!("shutdown.exe exited with status {status}");
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = args;
+        anyhow::bail!("shutdown.exe is only supported on Windows")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "refusing to execute real shutdown.exe")]
+    fn test_build_never_reaches_real_shutdown() {
+        let _ = execute_shutdown(&["/r", "/t", "0"]);
+    }
 }

@@ -17,7 +17,10 @@ use crate::{
     audit_log,
     auth::{AuthConfig, AuthError, NonceStore, verify_request},
     firmware::{self, FirmwarePaths},
-    power::{PowerAction, PowerResult, accepted_sleep_result, run_power_action},
+    power::{
+        PowerAction, PowerResult, accepted_sleep_result, allow_real_power_if_configured,
+        run_power_action,
+    },
 };
 use wake_check::PowerAction as SharedPowerAction;
 
@@ -33,12 +36,23 @@ pub struct AppState {
     auth: Arc<AuthConfig>,
     nonces: Arc<NonceStore>,
     dry_run: bool,
+    /// 電源実行の差し替え口。本番は `run_power_action`、結合テストは
+    /// 記録だけのmockを渡す。テストが本物のexecutorに届かない根拠の1つ。
+    power: PowerExecutor,
     /// 認証失敗アラートの送信先。config未設定なら None(通知しないだけ)。
     alert: Option<Arc<AlertNotifier>>,
     /// テストで時刻を固定するためのクロック。
     clock: Arc<dyn Fn() -> time::OffsetDateTime + Send + Sync>,
     /// firmware配信ファイルの配置。既定は実行ファイルと同じディレクトリ。
     firmware: FirmwarePaths,
+}
+
+/// 電源実行の差し替え口。本番は本物のexecutor、結合テストは記録だけのmock。
+pub type PowerExecutor =
+    Arc<dyn Fn(PowerAction, bool) -> anyhow::Result<PowerResult> + Send + Sync>;
+
+fn default_power_executor() -> PowerExecutor {
+    Arc::new(run_power_action)
 }
 
 #[derive(Clone)]
@@ -85,6 +99,16 @@ pub fn router(config: AgentConfig) -> Router {
 /// 配置に依存したテストは並行実行で競合するため、統合テストでは
 /// 一時ディレクトリを指すこの関数を使う。
 pub fn router_with_firmware_paths(config: AgentConfig, firmware: FirmwarePaths) -> Router {
+    router_with_power(config, firmware, default_power_executor())
+}
+
+/// テスト用に電源実行まで差し替えられるrouter。渡すexecutorは記録だけの
+/// mockにし、本物の `shutdown.exe`/`SetSuspendState` へ届けないこと。
+pub fn router_with_power(
+    config: AgentConfig,
+    firmware: FirmwarePaths,
+    power: PowerExecutor,
+) -> Router {
     let alert = AlertNotifier::from_config(&config).map(Arc::new);
     let state = AppState {
         auth: Arc::new(AuthConfig {
@@ -93,6 +117,7 @@ pub fn router_with_firmware_paths(config: AgentConfig, firmware: FirmwarePaths) 
         }),
         nonces: Arc::new(NonceStore::default()),
         dry_run: config.dry_run,
+        power,
         alert,
         clock: Arc::new(time::OffsetDateTime::now_utc),
         firmware,
@@ -126,6 +151,7 @@ pub async fn serve_with_shutdown(
     config: AgentConfig,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
+    allow_real_power_if_configured(config.dry_run);
     let addr: SocketAddr = config.bind.parse()?;
     let listener = TcpListener::bind(addr).await?;
     axum::serve(listener, router(config))
@@ -312,9 +338,9 @@ async fn command(
     // sleepだけは受理応答を先に返す(下の `sleep_accepted` 参照)。
     // reboot/shutdownは従来どおり実行完了後に200を返す。
     if action == PowerAction::Sleep {
-        return sleep_accepted(state.dry_run).await;
+        return sleep_accepted(&state).await;
     }
-    execute_power_action(state.dry_run, action).await
+    execute_power_action(&state, action).await
 }
 
 enum CommandBodyError {
@@ -332,14 +358,16 @@ fn parse_command_body(body: &Bytes) -> Result<CommandRequest, CommandBodyError> 
     Ok(request)
 }
 
-async fn execute_power_action(dry_run: bool, action: PowerAction) -> Response {
+async fn execute_power_action(state: &AppState, action: PowerAction) -> Response {
     // 監査ログも電源操作(shutdown.exeの起動)もblocking I/Oのため、
     // asyncワーカーを塞がないようblockingスレッドへ逃がす。fail-closed
     // (監査ログを残せないなら電源操作しない)の順序はこのクロージャ内で維持する。
+    let dry_run = state.dry_run;
+    let power = Arc::clone(&state.power);
     let outcome = tokio::task::spawn_blocking(move || -> Result<PowerResult, CommandFailure> {
         audit_log::append(action.slug(), dry_run, "accepted").map_err(CommandFailure::Audit)?;
 
-        let result = run_power_action(action, dry_run);
+        let result = power(action, dry_run);
         let label = if result.is_ok() { "ok" } else { "failed" };
         if let Err(err) = audit_log::append(action.slug(), dry_run, label) {
             tracing::error!("failed to write audit log result: {err}");
@@ -382,7 +410,9 @@ async fn execute_power_action(dry_run: bool, action: PowerAction) -> Response {
 /// `"accepted"` にする。実行の成否は応答に含められず、監査ログの追記と
 /// tracingにだけ残る。`dry_run` では実行スレッドを作らない。
 /// 監査ログを残せないときは実行せず500を返す(fail-closed、他actionと同様)。
-async fn sleep_accepted(dry_run: bool) -> Response {
+async fn sleep_accepted(state: &AppState) -> Response {
+    let dry_run = state.dry_run;
+    let power = Arc::clone(&state.power);
     let audit =
         tokio::task::spawn_blocking(move || audit_log::append("sleep", dry_run, "accepted")).await;
     match audit {
@@ -408,9 +438,9 @@ async fn sleep_accepted(dry_run: bool) -> Response {
     let response = (StatusCode::OK, Json(accepted_sleep_result(dry_run))).into_response();
     if !dry_run {
         // tokioのblockingプールを復帰まで塞がないよう専用OSスレッドで実行する。
-        std::thread::spawn(|| {
+        std::thread::spawn(move || {
             std::thread::sleep(SLEEP_RESPONSE_GRACE);
-            match run_power_action(PowerAction::Sleep, false) {
+            match power(PowerAction::Sleep, false) {
                 Ok(_) => {
                     if let Err(err) = audit_log::append("sleep", false, "ok") {
                         tracing::error!("failed to write audit log result: {err}");

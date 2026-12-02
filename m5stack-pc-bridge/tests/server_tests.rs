@@ -2,9 +2,21 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode},
 };
-use m5stack_pc_bridge::{app_config::AgentConfig, audit_log, server::router};
+use m5stack_pc_bridge::{
+    app_config::AgentConfig,
+    audit_log,
+    power::{PowerAction, accepted_sleep_result},
+    server::{PowerExecutor, router, router_with_power},
+};
 use pc_remote_signing::sign_request as sign_request_result;
 use serde_json::Value;
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use time::OffsetDateTime;
 use tower::ServiceExt;
 
@@ -32,6 +44,17 @@ fn config() -> AgentConfig {
         shared_secret: "local-development-secret".to_string(),
         allowed_skew_seconds: 60,
         dry_run: true,
+        telegram_bot_token: None,
+        telegram_chat_id: None,
+    }
+}
+
+fn config_nondry() -> AgentConfig {
+    AgentConfig {
+        bind: "127.0.0.1:0".to_string(),
+        shared_secret: "local-development-secret".to_string(),
+        allowed_skew_seconds: 60,
+        dry_run: false,
         telegram_bot_token: None,
         telegram_chat_id: None,
     }
@@ -502,6 +525,204 @@ async fn reboot_returns_500_when_audit_log_is_unwritable() {
         body.contains("failed to write audit log"),
         "fail-closed response should mention audit log: {body:?}"
     );
+}
+
+#[tokio::test]
+async fn sleep_returns_500_when_audit_log_is_unwritable() {
+    let _audit_guard = AUDIT_PATH_LOCK.lock().await;
+    let _blocker = AuditPathBlocker::install();
+
+    let app = router(config());
+    let response = app
+        .oneshot(signed_post(
+            "/sleep",
+            "server-nonce-sleep-audit-fail-closed",
+            r#"{"confirm":true}"#,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = to_bytes(response.into_body(), 1024).await.unwrap();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(
+        body.contains("failed to write audit log"),
+        "fail-closed response should mention audit log: {body:?}"
+    );
+}
+
+#[tokio::test]
+async fn reboot_returns_500_when_power_execution_fails() {
+    let _audit_guard = AUDIT_PATH_LOCK.lock().await;
+    let calls: Arc<Mutex<Vec<(PowerAction, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let power: PowerExecutor = {
+        let calls = Arc::clone(&calls);
+        Arc::new(move |action, dry_run| {
+            calls.lock().unwrap().push((action, dry_run));
+            Err(anyhow::anyhow!("simulated power failure"))
+        })
+    };
+    let paths = m5stack_pc_bridge::firmware::FirmwarePaths::from_exe_dir();
+    let app = router_with_power(config_nondry(), paths, power);
+    let response = app
+        .oneshot(signed_post(
+            "/reboot",
+            "server-nonce-power-fail",
+            r#"{"confirm":true}"#,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(
+        body.contains("power command failed"),
+        "power failure should map to 500: {body:?}"
+    );
+    assert_eq!(*calls.lock().unwrap(), vec![(PowerAction::Reboot, false)]);
+}
+
+#[tokio::test]
+async fn sleep_nondry_returns_accepted_without_blocking() {
+    let _audit_guard = AUDIT_PATH_LOCK.lock().await;
+    let audit_path = audit_log::path();
+    let before = std::fs::read_to_string(&audit_path).unwrap_or_default();
+    let invoked = Arc::new(AtomicBool::new(false));
+    let power: PowerExecutor = {
+        let invoked = Arc::clone(&invoked);
+        Arc::new(move |action, dry_run| {
+            assert_eq!(action, PowerAction::Sleep);
+            assert!(!dry_run);
+            invoked.store(true, Ordering::SeqCst);
+            Ok(accepted_sleep_result(false))
+        })
+    };
+    let paths = m5stack_pc_bridge::firmware::FirmwarePaths::from_exe_dir();
+    let app = router_with_power(config_nondry(), paths, power);
+    let response = app
+        .oneshot(signed_post(
+            "/sleep",
+            "server-nonce-sleep-nondry",
+            r#"{"confirm":true}"#,
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["action"], "sleep");
+    assert_eq!(json["dry_run"], false);
+    assert_eq!(json["result"], "accepted");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let after = std::fs::read_to_string(&audit_path).unwrap_or_default();
+        let appended = after.get(before.len()..).unwrap_or(&after);
+        if appended.contains("action=sleep") && appended.contains("result=ok") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "background sleep executor did not finish: {appended:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(invoked.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn reboot_returns_401_for_non_numeric_timestamp() {
+    let app = router(config());
+    let body = r#"{"confirm":true}"#;
+    let timestamp = "not-a-number";
+    let nonce = "server-nonce-bad-timestamp";
+    let secret = b"local-development-secret";
+    let signature = sign_request(
+        secret,
+        "POST",
+        "/reboot",
+        1_700_000_000,
+        nonce,
+        body.as_bytes(),
+    );
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/reboot")
+                .header("content-type", "application/json")
+                .header("x-timestamp", timestamp)
+                .header("x-nonce", nonce)
+                .header("x-signature", signature)
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn reboot_returns_401_for_empty_and_blank_nonce() {
+    for (nonce, header_value) in [
+        ("server-nonce-empty-sig", ""),
+        ("server-nonce-blank-sig", "   "),
+    ] {
+        let app = router(config());
+        let body = r#"{"confirm":true}"#;
+        let timestamp = OffsetDateTime::now_utc().unix_timestamp();
+        let secret = b"local-development-secret";
+        let signature = sign_request(secret, "POST", "/reboot", timestamp, nonce, body.as_bytes());
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/reboot")
+                    .header("content-type", "application/json")
+                    .header("x-timestamp", timestamp.to_string())
+                    .header("x-nonce", header_value)
+                    .header("x-signature", signature)
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "nonce={header_value:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reboot_returns_401_for_blank_signature() {
+    let app = router(config());
+    let body = r#"{"confirm":true}"#;
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/reboot")
+                .header("content-type", "application/json")
+                .header("x-timestamp", timestamp.to_string())
+                .header("x-nonce", "server-nonce-blank-sig")
+                .header("x-signature", "   ")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }
 
 /// audit.logの場所をディレクトリで塞ぎ、`append` を必ず失敗させる仕掛け。

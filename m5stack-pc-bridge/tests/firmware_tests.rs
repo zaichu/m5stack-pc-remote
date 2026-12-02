@@ -185,6 +185,28 @@ async fn missing_firmware_returns_404_not_500() {
 }
 
 #[tokio::test]
+async fn unreadable_firmware_returns_500_not_404() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = FirmwarePaths {
+        bin: dir.path().to_path_buf(),
+        version: dir.path().join("firmware.version"),
+    };
+
+    for (path, nonce) in [
+        ("/firmware/manifest", "fw-nonce-5a"),
+        ("/firmware", "fw-nonce-5b"),
+    ] {
+        let app = router_with_firmware_paths(config(), paths.clone());
+        let response = app.oneshot(signed_get(path, nonce)).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn unsigned_requests_are_rejected() {
     let (_dir, paths) = setup_files(Some(FIRMWARE_VERSION));
 
