@@ -67,7 +67,7 @@ pub fn verify_take_signature(
 pub enum TakeDecision {
     Empty,
     Expired,
-    Hit(AlexaCommand),
+    Hit(PendingCommand),
 }
 
 pub fn decide_take(stored_json: Option<&str>, now: i64) -> TakeDecision {
@@ -80,7 +80,7 @@ pub fn decide_take(stored_json: Option<&str>, now: i64) -> TakeDecision {
     if is_expired(pending.created_at, now) {
         TakeDecision::Expired
     } else {
-        TakeDecision::Hit(pending.command)
+        TakeDecision::Hit(pending)
     }
 }
 
@@ -179,9 +179,12 @@ mod entry {
             .execute()
             .await?;
         match decide_take(kv.get(KV_KEY_PENDING).text().await?.as_deref(), now) {
-            TakeDecision::Hit(command) => {
+            TakeDecision::Hit(pending) => {
                 kv.delete(KV_KEY_PENDING).await?;
-                Response::from_json(&serde_json::json!({ "command": command.as_str() }))
+                Response::from_json(&serde_json::json!({
+                    "command": pending.command.as_str(),
+                    "created_at": pending.created_at,
+                }))
             }
             TakeDecision::Expired => {
                 kv.delete(KV_KEY_PENDING).await?;
@@ -308,7 +311,10 @@ mod tests {
         let stored = encode_pending(AlexaCommand::Wake, TIMESTAMP);
         assert_eq!(
             decide_take(Some(&stored), TIMESTAMP + 10),
-            TakeDecision::Hit(AlexaCommand::Wake)
+            TakeDecision::Hit(PendingCommand {
+                command: AlexaCommand::Wake,
+                created_at: TIMESTAMP,
+            })
         );
     }
 
