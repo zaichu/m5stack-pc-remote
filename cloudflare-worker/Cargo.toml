@@ -1,0 +1,26 @@
+[package]
+name = "cloudflare-worker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+alexa-command = { path = "../shared/alexa-command" }
+pc-remote-signing = { path = "../shared/pc-remote-signing" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = { version = "0.9" }
+worker-macros = { version = "0.9" }
+
+[lints.cargo]
+unused_dependencies = "warn"
+
+[lints.clippy]
+missing_const_for_fn = "warn"
+use_self = "warn"
