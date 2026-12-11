@@ -21,10 +21,12 @@
 
 これらは無料プラン条件や利用上限に依存するため、初期の運用必須経路にはしません。実験的に使う場合でも、課金が発生しないこと、無料枠超過時に失敗すること、支払い方法登録が不要または課金停止できることを事前確認します。
 
-- Cloudflare Workers(無料プラン)を Alexa 経路の命令受け箱に使う場合(docs/alexa.md)。
+- Cloudflare Workers(無料プラン)と D1(無料プラン)を Alexa 経路の受け箱に使う場合(docs/alexa.md)。
 
-無料プランは支払い方法の登録が要らず、上限(1日10万リクエスト等)を超えたリクエストは
+無料プランは支払い方法の登録が要らず、上限を超えたリクエストやクエリは
 失敗するだけで課金されません(有料プランへの自動切替はありません)。
-M5Stack の取り出し間隔は上限に十分収まる値(30 秒間隔で1日3千回弱)にし、
+Workers 無料枠は1日10万リクエスト、D1 無料枠は読み500万行/日・書き10万行/日です。
+M5Stack の取り出し間隔は上限に十分収まる値(30 秒間隔で1日あたり読み書きとも数千行)にし、
 上限到達時は Alexa 経路の操作が失敗するだけで、Telegram 経路や本体操作には影響しません。
-Workers の料金詳細は https://developers.cloudflare.com/workers/platform/pricing/ を参照してください。
+料金の根拠は https://developers.cloudflare.com/workers/platform/pricing/ と
+https://developers.cloudflare.com/d1/platform/pricing/ を参照してください。
