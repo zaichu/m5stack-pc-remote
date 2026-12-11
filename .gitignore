@@ -10,6 +10,7 @@ m5stack-pc-bridge/config.toml
 # Rust generated files.
 target/
 m5stack-pc-bridge/target/
+cloudflare-worker/target/
 # shared/はlibraryなのでlockfileはコミットしない。
 # firmware/bridge側から直接cargoを叩くと生成される。
 shared/*/Cargo.lock
@@ -46,3 +47,10 @@ __pycache__/
 .coverage
 *.log
 docs/tasks/
+
+# Cloudflare Worker build outputs.
+cloudflare-worker/build/
+cloudflare-worker/.wrangler/
+
+# Alexa-hosted skill lambda dependencies.
+alexa-skill/lambda/node_modules/
