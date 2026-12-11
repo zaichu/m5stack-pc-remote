@@ -51,6 +51,3 @@ docs/tasks/
 # Cloudflare Worker build outputs.
 cloudflare-worker/build/
 cloudflare-worker/.wrangler/
-
-# Alexa-hosted skill lambda dependencies.
-alexa-skill/lambda/node_modules/

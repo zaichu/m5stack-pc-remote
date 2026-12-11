@@ -20,7 +20,7 @@
     "apis": {
       "custom": {
         "endpoint": {
-          "uri": "arn:aws:lambda:replace-with-region:replace-with-account:function:replace-with-function"
+          "uri": "https://replace-with-worker-subdomain.workers.dev/alexa"
         },
         "interfaces": []
       }
