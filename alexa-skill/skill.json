@@ -1,0 +1,40 @@
+{
+  "manifest": {
+    "publishingInformation": {
+      "locales": {
+        "ja-JP": {
+          "summary": "自宅PCの起動・シャットダウン・再起動を声で行います。",
+          "examplePhrases": [
+            "アレクサ、パソコンリモコンでパソコンをつけて",
+            "アレクサ、パソコンリモコンでパソコンを消して",
+            "アレクサ、パソコンリモコンでパソコンを再起動して"
+          ],
+          "name": "PCリモコン",
+          "description": "自宅PCの起動・シャットダウン・再起動を声で行う個人利用のスキルです。シャットダウンと再起動は確認の後に実行します。"
+        }
+      },
+      "isAvailableWorldwide": true,
+      "testingInstructions": "個人利用のため公開しません。",
+      "category": "PRODUCTIVITY"
+    },
+    "apis": {
+      "custom": {
+        "endpoint": {
+          "uri": "arn:aws:lambda:replace-with-region:replace-with-account:function:replace-with-function"
+        },
+        "interfaces": []
+      }
+    },
+    "manifestVersion": "1.0",
+    "privacyAndCompliance": {
+      "allowsPurchases": false,
+      "usesPersonalInfo": false,
+      "isChildDirected": false,
+      "isExportCompliant": true,
+      "containsAds": false,
+      "locales": {
+        "ja-JP": {}
+      }
+    }
+  }
+}
