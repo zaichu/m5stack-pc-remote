@@ -4,7 +4,9 @@ use std::time::Duration;
 use crate::app_config::AppConfig;
 use crate::bridge_client;
 use crate::settings::RuntimeSettings;
-use crate::telegram::{OperationLock, PowerLock, SharedWakeWatch, begin_wake_watch, lock_power};
+use crate::telegram::{
+    HttpsLock, OperationLock, PowerLock, SharedWakeWatch, begin_wake_watch, lock_https, lock_power,
+};
 
 pub fn is_configured(config: &AppConfig) -> bool {
     !config.alexa_worker_url.trim().is_empty()
@@ -21,6 +23,7 @@ pub fn run(
     power_lock: PowerLock,
     operation_lock: OperationLock,
     wake_watch: SharedWakeWatch,
+    https_lock: HttpsLock,
 ) {
     let mut delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
     loop {
@@ -34,9 +37,12 @@ pub fn run(
             &power_lock,
             &operation_lock,
             &wake_watch,
+            &https_lock,
         ) {
             Ok(()) => {
                 delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
+                std::thread::sleep(Duration::from_secs(delay_secs));
+                delay_secs = alexa_command::next_reconnect_delay_secs(delay_secs);
             }
             Err(e) => {
                 println!("alexa ws error: {e}");
@@ -48,15 +54,23 @@ pub fn run(
 }
 
 #[cfg(target_os = "espidf")]
+enum WsEvent {
+    Connected,
+    Message(Vec<u8>),
+    Disconnected,
+}
+
+#[cfg(target_os = "espidf")]
 fn connect_and_serve(
     config: &AppConfig,
     settings: &RuntimeSettings,
     power_lock: &PowerLock,
     operation_lock: &OperationLock,
     wake_watch: &SharedWakeWatch,
+    https_lock: &HttpsLock,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use esp_idf_svc::ws::client::{EspWebSocketClient, EspWebSocketClientConfig};
-    use std::sync::{Mutex, mpsc};
+    use std::sync::mpsc;
 
     let timestamp = bridge_client::unix_now()?;
     let nonce = bridge_client::nonce();
@@ -78,76 +92,140 @@ fn connect_and_serve(
     let ws_config = EspWebSocketClientConfig {
         crt_bundle_attach: Some(esp_idf_sys::esp_crt_bundle_attach),
         disable_auto_reconnect: true,
+        disable_pingpong_discon: false,
         ping_interval_sec: Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS),
         pingpong_timeout_sec: Duration::from_secs(10),
         keep_alive_idle: Some(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS)),
         keep_alive_interval: Some(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS)),
+        buffer_size: 1024,
+        task_stack: 4096,
         network_timeout_ms: Duration::from_secs(10),
         reconnect_timeout_ms: Duration::from_secs(10),
         ..Default::default()
     };
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let buf = Arc::new(Mutex::new(Vec::new()));
-    let client = EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(10), {
-        let tx = tx.clone();
-        let buf = Arc::clone(&buf);
-        move |event| {
-            let Ok(event) = event else {
-                return;
-            };
-            match &event.event_type {
-                esp_idf_svc::ws::client::WebSocketEventType::Text(msg) => {
-                    let mut acc = buf.lock().unwrap_or_else(|e| e.into_inner());
-                    if msg.is_first() {
-                        acc.clear();
+    let (tx, rx) = mpsc::channel::<WsEvent>();
+    let client = {
+        let _guard = lock_https(https_lock);
+        EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(10), {
+            let tx = tx.clone();
+            move |event| match event {
+                Ok(event) => match &event.event_type {
+                    esp_idf_svc::ws::client::WebSocketEventType::Connected => {
+                        let _ = tx.send(WsEvent::Connected);
                     }
-                    acc.extend_from_slice(msg.data());
-                    if msg.is_last() {
-                        let bytes = std::mem::take(&mut *acc);
-                        let _ = tx.send(bytes);
+                    esp_idf_svc::ws::client::WebSocketEventType::Text(text) => {
+                        let _ = tx.send(WsEvent::Message(text.as_bytes().to_vec()));
                     }
+                    esp_idf_svc::ws::client::WebSocketEventType::Disconnected
+                    | esp_idf_svc::ws::client::WebSocketEventType::Closed
+                    | esp_idf_svc::ws::client::WebSocketEventType::Close(_) => {
+                        let _ = tx.send(WsEvent::Disconnected);
+                    }
+                    _ => {}
+                },
+                Err(_) => {
+                    let _ = tx.send(WsEvent::Disconnected);
                 }
-                _ => {}
             }
+        })?
+    };
+    drop(tx);
+    let mut connected = false;
+    match rx.recv_timeout(Duration::from_secs(15)) {
+        Ok(WsEvent::Connected) => {
+            connected = true;
+            println!("alexa ws connected");
         }
-    })?;
-    println!("alexa ws connected");
+        Ok(WsEvent::Message(bytes)) => {
+            connected = true;
+            println!("alexa ws connected");
+            handle_message(
+                config,
+                settings,
+                power_lock,
+                operation_lock,
+                wake_watch,
+                &mut None,
+                &bytes,
+            );
+        }
+        Ok(WsEvent::Disconnected) => {
+            return Err("alexa ws disconnected before connect".into());
+        }
+        Err(_) => {
+            return Err("alexa ws connect timeout".into());
+        }
+    }
     let mut last: Option<alexa_command::PendingCommand> = None;
     loop {
         match rx.recv_timeout(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS + 30)) {
-            Ok(bytes) => {
-                if bytes == alexa_command::WS_PONG_TEXT.as_bytes() {
-                    continue;
-                }
-                let Some(pending) = alexa_command::parse_push_message(&bytes) else {
-                    continue;
-                };
-                if !alexa_command::should_execute(last, pending) {
-                    continue;
-                }
-                last = Some(pending);
-                execute(
+            Ok(WsEvent::Connected) => {
+                connected = true;
+            }
+            Ok(WsEvent::Message(bytes)) => {
+                connected = true;
+                handle_message(
                     config,
                     settings,
                     power_lock,
                     operation_lock,
                     wake_watch,
-                    pending,
+                    &mut last,
+                    &bytes,
                 );
+            }
+            Ok(WsEvent::Disconnected) => {
+                if connected {
+                    return Ok(());
+                }
+                return Err("alexa ws disconnected".into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if !client.is_connected() {
-                    return Err("alexa ws disconnected".into());
+                    if connected {
+                        return Ok(());
+                    }
+                    return Err("alexa ws lost".into());
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if connected {
+                    return Ok(());
+                }
                 return Err("alexa ws channel closed".into());
             }
         }
-        if !client.is_connected() {
-            return Err("alexa ws lost".into());
-        }
     }
+}
+
+#[cfg(target_os = "espidf")]
+fn handle_message(
+    config: &AppConfig,
+    settings: &RuntimeSettings,
+    power_lock: &PowerLock,
+    operation_lock: &OperationLock,
+    wake_watch: &SharedWakeWatch,
+    last: &mut Option<alexa_command::PendingCommand>,
+    bytes: &[u8],
+) {
+    if bytes == alexa_command::WS_PONG_TEXT.as_bytes() {
+        return;
+    }
+    let Some(pending) = alexa_command::parse_push_message(bytes) else {
+        return;
+    };
+    if !alexa_command::should_execute(*last, pending) {
+        return;
+    }
+    *last = Some(pending);
+    execute(
+        config,
+        settings,
+        power_lock,
+        operation_lock,
+        wake_watch,
+        pending,
+    );
 }
 
 #[cfg(target_os = "espidf")]

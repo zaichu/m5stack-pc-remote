@@ -61,6 +61,17 @@ wrangler deploy
 表示された `https://m5stack-alexa-commands.<subdomain>.workers.dev` が
 スキルのエンドポイントと M5Stack の WebSocket 接続先になります。
 
+#313 以前で D1(`m5stack-alexa-commands`)を作っていた場合は、
+`cloudflare-worker/migrations/0002_drop_polling.sql` で表を消すか、
+D1 ごと消します。`wrangler.toml` から D1 設定を外したため
+`migrations apply` では当てられません。
+
+```bash
+wrangler d1 execute m5stack-alexa-commands --remote \
+  --file=cloudflare-worker/migrations/0002_drop_polling.sql
+wrangler d1 delete m5stack-alexa-commands
+```
+
 動作確認は環境変数にだけ値を置いて行います。
 
 ```bash
@@ -126,8 +137,6 @@ Alexa 開発者コンソールで作ります。エンドポイントは手順 A
 ルーティンに「はい」を自動送信させて確認を飛ばす設定にはしません。
 #310 の条件どおり、保留中の命令を送る経路はスキルの Yes 応答だけです。
 
-## Worker API 仕様(#311 向け)
-
 ## Worker API 仕様
 
 M5Stack の WebSocket 受け取り(#315)はこの仕様に従います。
@@ -161,10 +170,16 @@ M5Stack の WebSocket 受け取り(#315)はこの仕様に従います。
   Hibernation 中の待ち時間は課金・上限の対象になりません。
 - M5Stack の WebSocket は
   `alexa_worker_url` を `https://` から `wss://` へ読み替えた `/ws` に張ります。
+  `https://` 以外は無効です。
   firmware の `alexa_worker_url` に Worker の URL を入れ、
   署名の鍵は `bridge_shared_secret` をそのまま使います。`alexa_worker_url` が空なら
-  WebSocket は無効です。切れたら 5 秒から倍々に伸ばしてつなぎ直し、上限は 60 秒です。
+  WebSocket は無効です。接続に成功したら待ち時間は 5 秒に戻し、
+  切れたら 5 秒から倍々に伸ばしてつなぎ直し、上限は 60 秒です。
   生存確認は 30 秒間隔の protocol ping で、切れても Telegram 処理と画面更新は止めません。
+  WS の接続開始は Telegram と同じ HttpsLock の内側で行い、
+  TLS ハンドシェイクの同時実行を避けます。定常の 2 本同時張りは
+  `CONFIG_MBEDTLS_DYNAMIC_BUFFER` で賄う想定のため、実機で Telegram との
+  同時動作を確かめてから使います。
   届いた `{"command","created_at"}` は `(command, created_at)` が前回と同じなら二重実行しません。
 
 Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本):

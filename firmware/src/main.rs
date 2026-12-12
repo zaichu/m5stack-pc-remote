@@ -183,9 +183,10 @@ fn apply_online_actions(
         let pl = Arc::clone(power_lock);
         let ol = operation_lock.clone();
         let ww = wake_watch.clone();
+        let hl = https_lock.clone();
         match std::thread::Builder::new()
             .stack_size(12 * 1024)
-            .spawn(move || crate::alexa::run(cfg, st, pl, ol, ww))
+            .spawn(move || crate::alexa::run(cfg, st, pl, ol, ww, hl))
         {
             Ok(_) => {
                 *alexa_started = true;

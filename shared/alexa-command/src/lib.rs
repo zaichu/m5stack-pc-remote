@@ -102,9 +102,7 @@ pub fn ws_url(base: &str, timestamp: i64, nonce: &str, signature: &str) -> Optio
     }
     let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
         format!("wss://{rest}")
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+    } else if trimmed.starts_with("wss://") {
         trimmed.to_string()
     } else {
         return None;
@@ -263,8 +261,12 @@ mod tests {
     fn ws_url_rejects_bad_base_and_empty_auth() {
         assert_eq!(ws_url("", NOW, "n", "s"), None);
         assert_eq!(ws_url("ftp://example.dev", NOW, "n", "s"), None);
-        assert_eq!(ws_url("https://example.dev", NOW, "", "s"), None);
+        assert_eq!(ws_url("http://example.dev", NOW, "n", "s"), None);
+        assert_eq!(ws_url("ws://example.dev", NOW, "n", "s"), None);
+        assert_eq!(ws_url("wss://example.dev", NOW, "", "s"), None);
         assert_eq!(ws_url("https://example.dev", NOW, "n", ""), None);
+        let wss = ws_url("wss://example.dev", NOW, "n", "s").unwrap();
+        assert!(wss.starts_with("wss://example.dev/ws?"));
     }
 
     #[test]
