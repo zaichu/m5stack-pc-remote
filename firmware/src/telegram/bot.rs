@@ -1205,7 +1205,9 @@ impl Client {
             // Issue #163 c0: 接続確立から応答完了までの所要時間を出す。
             // URL(tokenを含む)は出さず、method名とミリ秒だけ。
             let started = Instant::now();
-            let mut client = self.api.http_client()?;
+            let mut client = self
+                .api
+                .http_client_with_timeout(Duration::from_secs(u64::from(long_poll_timeout) + 10))?;
             let request = client.request(Method::Get, &url, &[])?;
             let mut response = request.submit()?;
             let status = response.status();

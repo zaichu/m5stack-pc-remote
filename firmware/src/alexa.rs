@@ -10,7 +10,7 @@ use crate::bridge_client;
 use crate::telegram::{HttpsLock, lock_https};
 
 pub const POLL_INTERVAL: Duration = Duration::from_secs(alexa_command::TAKE_POLL_INTERVAL_SECS);
-const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const RESPONSE_MAX_BYTES: usize = alexa_command::TAKE_RESPONSE_MAX_BYTES;
 
 pub fn is_configured(config: &AppConfig) -> bool {
