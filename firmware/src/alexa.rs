@@ -61,6 +61,9 @@ enum WsEvent {
 }
 
 #[cfg(target_os = "espidf")]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "espidf")]
 fn connect_and_serve(
     config: &AppConfig,
     settings: &RuntimeSettings,
@@ -128,7 +131,7 @@ fn connect_and_serve(
         }
     })?;
     drop(tx);
-    let first = rx.recv_timeout(Duration::from_secs(15));
+    let first = rx.recv_timeout(CONNECT_TIMEOUT);
     drop(guard);
     let mut connected = false;
     let mut last: Option<alexa_command::PendingCommand> = None;
