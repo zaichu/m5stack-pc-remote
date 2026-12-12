@@ -57,6 +57,10 @@ enum WsEvent {
 }
 
 #[cfg(target_os = "espidf")]
+static WS_EVENT_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<WsEvent>>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(target_os = "espidf")]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "espidf")]
@@ -102,29 +106,40 @@ fn connect_and_serve(
         ..Default::default()
     };
     let (tx, rx) = mpsc::channel::<WsEvent>();
-    let client = EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(3), {
-        let tx = tx.clone();
-        move |event| match event {
-            Ok(event) => match &event.event_type {
-                esp_idf_svc::ws::client::WebSocketEventType::Connected => {
-                    let _ = tx.send(WsEvent::Connected);
-                }
-                esp_idf_svc::ws::client::WebSocketEventType::Text(text) => {
-                    let _ = tx.send(WsEvent::Message(text.as_bytes().to_vec()));
-                }
-                esp_idf_svc::ws::client::WebSocketEventType::Disconnected
-                | esp_idf_svc::ws::client::WebSocketEventType::Closed
-                | esp_idf_svc::ws::client::WebSocketEventType::Close(_) => {
+    *WS_EVENT_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    let client = match EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(3), {
+        move |event| {
+            let guard = WS_EVENT_TX.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(tx) = guard.as_ref() else {
+                return;
+            };
+            match event {
+                Ok(event) => match &event.event_type {
+                    esp_idf_svc::ws::client::WebSocketEventType::Connected => {
+                        let _ = tx.send(WsEvent::Connected);
+                    }
+                    esp_idf_svc::ws::client::WebSocketEventType::Text(text) => {
+                        let _ = tx.send(WsEvent::Message(text.as_bytes().to_vec()));
+                    }
+                    esp_idf_svc::ws::client::WebSocketEventType::Disconnected
+                    | esp_idf_svc::ws::client::WebSocketEventType::Closed
+                    | esp_idf_svc::ws::client::WebSocketEventType::Close(_) => {
+                        let _ = tx.send(WsEvent::Disconnected);
+                    }
+                    _ => {}
+                },
+                Err(_) => {
                     let _ = tx.send(WsEvent::Disconnected);
                 }
-                _ => {}
-            },
-            Err(_) => {
-                let _ = tx.send(WsEvent::Disconnected);
             }
         }
-    })?;
-    drop(tx);
+    }) {
+        Ok(client) => client,
+        Err(e) => {
+            *WS_EVENT_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err(e.into());
+        }
+    };
     let first = rx.recv_timeout(CONNECT_TIMEOUT);
     let mut connected = false;
     let mut last: Option<alexa_command::PendingCommand> = None;
@@ -201,6 +216,7 @@ fn connect_and_serve(
 #[cfg(target_os = "espidf")]
 fn destroy_client(client: esp_idf_svc::ws::client::EspWebSocketClient<'static>) {
     use esp_idf_svc::handle::RawHandle;
+    *WS_EVENT_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let handle = client.handle();
     std::mem::forget(client);
     unsafe {
