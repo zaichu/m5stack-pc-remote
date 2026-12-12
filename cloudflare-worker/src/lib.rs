@@ -188,7 +188,11 @@ pub fn root_spki_sha256_hex(root_spki_der: &[u8]) -> String {
     hex
 }
 
-pub fn verify_cert_chain(chain_der: &[Vec<u8>], trusted_spki_sha256_hex: &str) -> Option<Vec<u8>> {
+pub fn verify_cert_chain(
+    chain_der: &[Vec<u8>],
+    trusted_spki_sha256_hex: &str,
+    now_unix: i64,
+) -> Option<Vec<u8>> {
     use x509_parser::prelude::*;
     if chain_der.is_empty() {
         return None;
@@ -198,12 +202,37 @@ pub fn verify_cert_chain(chain_der: &[Vec<u8>], trusted_spki_sha256_hex: &str) -
         let (_, cert) = X509Certificate::from_der(der).ok()?;
         certs.push(cert);
     }
+    let now = ASN1Time::from_timestamp(now_unix).ok()?;
+    for cert in &certs {
+        if !cert.validity().is_valid_at(now) {
+            return None;
+        }
+    }
     for pair in certs.windows(2) {
         if !cert_signed_by(&pair[0], &pair[1]) {
             return None;
         }
     }
-    let trusted = certs.iter().any(|cert| {
+    for (depth, issuer) in certs.iter().enumerate().skip(1) {
+        let constraints = issuer.basic_constraints().ok()??;
+        if !constraints.value.ca {
+            return None;
+        }
+        if let Some(limit) = constraints.value.path_len_constraint {
+            let below = depth.saturating_sub(1);
+            if u32::try_from(below).is_ok_and(|below| limit < below) {
+                return None;
+            }
+        }
+        if issuer
+            .key_usage()
+            .ok()?
+            .is_some_and(|usage| !usage.value.key_cert_sign())
+        {
+            return None;
+        }
+    }
+    let trusted = certs.iter().skip(1).any(|cert| {
         let spki: &[u8] = cert.tbs_certificate.subject_pki.raw;
         root_spki_sha256_hex(spki) == trusted_spki_sha256_hex
     });
@@ -611,7 +640,7 @@ mod entry {
         let Some(chain) = cached_or_fetch_chain(env, &cert_url, now).await? else {
             return Response::error("bad request", 400);
         };
-        let Some(leaf_der) = verify_cert_chain(&chain, TRUSTED_CHAIN_CA_SPKI_SHA256) else {
+        let Some(leaf_der) = verify_cert_chain(&chain, TRUSTED_CHAIN_CA_SPKI_SHA256, now) else {
             return Response::error("bad request", 400);
         };
         let Some(public_key) = leaf_cert_rsa_public_key(&leaf_der, now) else {
@@ -1000,85 +1029,153 @@ mod tests {
             .pem()
     }
 
-    fn rsa_test_chain() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-        let root_key = rsa_test_key();
-        let root_pkcs1 = rsa_test_public_der(&root_key);
-        let root_spki = rsa_test_spki_der(&root_key);
-        let root_signer = RsaTestSigner {
-            key: root_key,
-            public_der: root_pkcs1,
+    fn rsa_test_ca(
+        sans: Vec<String>,
+        path_len: Option<u8>,
+        usages: Vec<rcgen::KeyUsagePurpose>,
+    ) -> (Vec<u8>, Vec<u8>, rcgen::Issuer<'static, RsaTestSigner>) {
+        let key = rsa_test_key();
+        let public_der = rsa_test_public_der(&key);
+        let spki = rsa_test_spki_der(&key);
+        let signer = RsaTestSigner { key, public_der };
+        let mut params = rcgen::CertificateParams::new(sans).unwrap();
+        params.is_ca = match path_len {
+            Some(limit) => rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(limit)),
+            None => rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained),
         };
-        let root_params =
-            rcgen::CertificateParams::new(vec!["root.example.com".to_string()]).unwrap();
-        let root_der = root_params
-            .self_signed(&root_signer)
-            .unwrap()
-            .der()
-            .to_vec();
-        let issuer = rcgen::Issuer::from_params(&root_params, root_signer);
-        let leaf_signer = RsaTestSigner::generate();
-        let leaf_params =
-            rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]).unwrap();
-        let leaf_der = leaf_params
-            .signed_by(&leaf_signer, &issuer)
-            .unwrap()
-            .der()
-            .to_vec();
-        (leaf_der, root_der, root_spki)
+        params.key_usages = usages;
+        let der = params.self_signed(&signer).unwrap().der().to_vec();
+        let issuer = rcgen::Issuer::new(params, signer);
+        (der, spki, issuer)
+    }
+
+    fn ca_usages() -> Vec<rcgen::KeyUsagePurpose> {
+        use rcgen::KeyUsagePurpose::*;
+        vec![DigitalSignature, KeyCertSign, CrlSign]
+    }
+
+    fn rsa_test_leaf(
+        issuer: &rcgen::Issuer<RsaTestSigner>,
+        sans: Vec<String>,
+    ) -> (Vec<u8>, RsaTestSigner) {
+        let signer = RsaTestSigner::generate();
+        let params = rcgen::CertificateParams::new(sans).unwrap();
+        let der = params.signed_by(&signer, issuer).unwrap().der().to_vec();
+        (der, signer)
     }
 
     #[test]
     fn cert_chain_links_must_verify_against_pinned_ca() {
-        let (leaf_der, root_der, root_spki) = rsa_test_chain();
+        let ca_usages = ca_usages();
+        let (root_der, root_spki, root_issuer) = rsa_test_ca(
+            vec!["root.example.com".to_string()],
+            None,
+            ca_usages.clone(),
+        );
+        let (leaf_der, _) = rsa_test_leaf(&root_issuer, vec!["echo-api.amazon.com".to_string()]);
         let trusted = root_spki_sha256_hex(&root_spki);
+        let chain = [leaf_der.clone(), root_der.clone()];
         assert_eq!(
-            verify_cert_chain(&[leaf_der.clone(), root_der.clone()], &trusted),
+            verify_cert_chain(&chain, &trusted, TIMESTAMP),
             Some(leaf_der.clone())
         );
 
-        assert_eq!(
-            verify_cert_chain(&[leaf_der.clone(), root_der.clone()], "wrong"),
-            None
-        );
+        assert_eq!(verify_cert_chain(&chain, "wrong", TIMESTAMP), None);
 
         let mut tampered = leaf_der.clone();
         tampered[10] ^= 0xff;
         assert_eq!(
-            verify_cert_chain(&[tampered, root_der.clone()], &trusted),
+            verify_cert_chain(&[tampered, root_der.clone()], &trusted, TIMESTAMP),
             None
         );
 
         assert_eq!(
-            verify_cert_chain(&[root_der.clone(), leaf_der.clone()], &trusted),
+            verify_cert_chain(&[root_der.clone(), leaf_der.clone()], &trusted, TIMESTAMP),
             None
         );
 
         assert_eq!(
-            verify_cert_chain(std::slice::from_ref(&leaf_der), &trusted),
+            verify_cert_chain(std::slice::from_ref(&leaf_der), &trusted, TIMESTAMP),
             None
         );
 
-        assert_eq!(verify_cert_chain(&[], &trusted), None);
-        assert_eq!(verify_cert_chain(&[b"bogus".to_vec()], &trusted), None);
+        assert_eq!(verify_cert_chain(&[], &trusted, TIMESTAMP), None);
+        assert_eq!(
+            verify_cert_chain(&[b"bogus".to_vec()], &trusted, TIMESTAMP),
+            None
+        );
+    }
+
+    #[test]
+    fn cert_chain_rejects_expired_leaf() {
+        let (_, _, root_issuer) =
+            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
+        let mut params =
+            rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]).unwrap();
+        params.not_after = time::OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
+        let signer = RsaTestSigner::generate();
+        let leaf_der = params
+            .signed_by(&signer, &root_issuer)
+            .unwrap()
+            .der()
+            .to_vec();
+        let (_, root_spki, _) =
+            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
+        let trusted = root_spki_sha256_hex(&root_spki);
+        assert_eq!(
+            verify_cert_chain(std::slice::from_ref(&leaf_der), &trusted, TIMESTAMP),
+            None
+        );
+    }
+
+    #[test]
+    fn cert_chain_rejects_non_ca_intermediate() {
+        let (_, _, root_issuer) =
+            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
+        let mid_signer = RsaTestSigner::generate();
+        let mid_params =
+            rcgen::CertificateParams::new(vec!["mid.example.com".to_string()]).unwrap();
+        let mid_der = mid_params
+            .signed_by(&mid_signer, &root_issuer)
+            .unwrap()
+            .der()
+            .to_vec();
+        let mid_issuer = rcgen::Issuer::new(mid_params, mid_signer);
+        let (leaf_der, _) = rsa_test_leaf(&mid_issuer, vec!["echo-api.amazon.com".to_string()]);
+        let (_, root_spki, _) =
+            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
+        let trusted = root_spki_sha256_hex(&root_spki);
+        assert_eq!(
+            verify_cert_chain(&[leaf_der, mid_der], &trusted, TIMESTAMP),
+            None
+        );
+    }
+
+    #[test]
+    fn cert_chain_rejects_issuer_without_key_cert_sign() {
+        use rcgen::KeyUsagePurpose::*;
+        let (_, _, root_issuer) = rsa_test_ca(
+            vec!["root.example.com".to_string()],
+            None,
+            vec![DigitalSignature, CrlSign],
+        );
+        let (leaf_der, _) = rsa_test_leaf(&root_issuer, vec!["echo-api.amazon.com".to_string()]);
+        let (_, root_spki, _) = rsa_test_ca(
+            vec!["root.example.com".to_string()],
+            None,
+            vec![DigitalSignature, CrlSign],
+        );
+        let trusted = root_spki_sha256_hex(&root_spki);
+        assert_eq!(
+            verify_cert_chain(std::slice::from_ref(&leaf_der), &trusted, TIMESTAMP),
+            None
+        );
     }
 
     #[test]
     fn three_level_chain_verifies_against_pinned_intermediate() {
-        let root_key = rsa_test_key();
-        let root_pkcs1 = rsa_test_public_der(&root_key);
-        let root_signer = RsaTestSigner {
-            key: root_key,
-            public_der: root_pkcs1,
-        };
-        let root_params =
-            rcgen::CertificateParams::new(vec!["root.example.com".to_string()]).unwrap();
-        let root_der = root_params
-            .self_signed(&root_signer)
-            .unwrap()
-            .der()
-            .to_vec();
-        let root_issuer = rcgen::Issuer::from_params(&root_params, root_signer);
-
+        let (root_der, _, root_issuer) =
+            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
         let inter_key = rsa_test_key();
         let inter_spki = rsa_test_spki_der(&inter_key);
         let inter_pkcs1 = rsa_test_public_der(&inter_key);
@@ -1086,28 +1183,70 @@ mod tests {
             key: inter_key,
             public_der: inter_pkcs1,
         };
-        let inter_params =
+        let mut inter_params =
             rcgen::CertificateParams::new(vec!["inter.example.com".to_string()]).unwrap();
+        inter_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        inter_params.key_usages = ca_usages();
         let inter_der = inter_params
             .signed_by(&inter_signer, &root_issuer)
             .unwrap()
             .der()
             .to_vec();
-        let inter_issuer = rcgen::Issuer::from_params(&inter_params, inter_signer);
+        let inter_issuer = rcgen::Issuer::new(inter_params, inter_signer);
 
-        let leaf_signer = RsaTestSigner::generate();
-        let leaf_params =
-            rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]).unwrap();
-        let leaf_der = leaf_params
-            .signed_by(&leaf_signer, &inter_issuer)
-            .unwrap()
-            .der()
-            .to_vec();
+        let (leaf_der, _) = rsa_test_leaf(&inter_issuer, vec!["echo-api.amazon.com".to_string()]);
 
         let chain = [leaf_der.clone(), inter_der, root_der];
         let pin = root_spki_sha256_hex(&inter_spki);
-        assert_eq!(verify_cert_chain(&chain, &pin), Some(leaf_der));
-        assert_eq!(verify_cert_chain(&chain, "wrong"), None);
+        assert_eq!(verify_cert_chain(&chain, &pin, TIMESTAMP), Some(leaf_der));
+        assert_eq!(verify_cert_chain(&chain, "wrong", TIMESTAMP), None);
+    }
+
+    #[test]
+    fn cert_chain_rejects_path_len_violation() {
+        let (_, _, root_issuer) =
+            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
+        let mid_key = rsa_test_key();
+        let mid_spki = rsa_test_spki_der(&mid_key);
+        let mid_pkcs1 = rsa_test_public_der(&mid_key);
+        let mid_signer = RsaTestSigner {
+            key: mid_key,
+            public_der: mid_pkcs1,
+        };
+        let mut mid_params =
+            rcgen::CertificateParams::new(vec!["mid.example.com".to_string()]).unwrap();
+        mid_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        mid_params.key_usages = ca_usages();
+        let mid_der = mid_params
+            .signed_by(&mid_signer, &root_issuer)
+            .unwrap()
+            .der()
+            .to_vec();
+        let mid_issuer = rcgen::Issuer::new(mid_params, mid_signer);
+
+        let sub_key = rsa_test_key();
+        let sub_pkcs1 = rsa_test_public_der(&sub_key);
+        let sub_signer = RsaTestSigner {
+            key: sub_key,
+            public_der: sub_pkcs1,
+        };
+        let mut sub_params =
+            rcgen::CertificateParams::new(vec!["sub.example.com".to_string()]).unwrap();
+        sub_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        sub_params.key_usages = ca_usages();
+        let sub_der = sub_params
+            .signed_by(&sub_signer, &mid_issuer)
+            .unwrap()
+            .der()
+            .to_vec();
+        let sub_issuer = rcgen::Issuer::new(sub_params, sub_signer);
+
+        let (leaf_der, _) = rsa_test_leaf(&sub_issuer, vec!["echo-api.amazon.com".to_string()]);
+        let pin = root_spki_sha256_hex(&mid_spki);
+        assert_eq!(
+            verify_cert_chain(&[leaf_der, sub_der, mid_der], &pin, TIMESTAMP),
+            None
+        );
     }
 
     #[test]

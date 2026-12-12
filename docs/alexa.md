@@ -175,13 +175,17 @@ Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本)
    の実チェーン(最上位の `VeriSign Class 3 Public Primary Certification Authority - G5`
    の公開鍵)から取得した。
    Amazon が正規に切り替えたら固定値を更新して redeploy する。
-4. `Signature-256` ヘッダーの RSA-SHA256 署名が本文と一致すること。
+   なお実チェーンはルート自体を配らないため、自己署名までの検証はしない。
+4. チェーン内の全証明書が有効期間内であること。
+   中間 CA には basicConstraints の CA フラグが必須で、keyUsage があれば
+   keyCertSign を含むこと。pathLen 制約も辿って確認する。
+5. `Signature-256` ヘッダーの RSA-SHA256 署名が本文と一致すること。
    旧形式の `Signature` ヘッダーしか無い呼び出しは RSA-SHA1 で検証します。
-5. 本文のスキル ID(`context.System.application.applicationId`)が
+6. 本文のスキル ID(`context.System.application.applicationId`)が
    `ALEXA_SKILL_ID` と一致すること。
-6. 本文の `request.timestamp` が現在時刻の前後 150 秒以内であること。
-7. 証明書は URL 単位で D1 に 24 時間キャッシュします。
-   キャッシュ利用時も毎回 1〜6 の検証を行います。
+7. 本文の `request.timestamp` が現在時刻の前後 150 秒以内であること。
+8. 証明書は URL 単位で D1 に 24 時間キャッシュします。
+   キャッシュ利用時も毎回 1〜7 の検証を行います。
 
 ## 公開する場合
 
@@ -192,8 +196,8 @@ Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本)
   配布対象国が要ります。テスト手順書も求められます。
 - 認定ではエンドポイントのセキュリティ検証(署名・時刻・証明書の確認)が審査されます。
   本 Worker は署名(`Signature-256` 優先、旧 `Signature` は互換)・時刻・証明書チェーン
-  (有効期限・`echo-api.amazon.com` の SAN・リンク検証・事前信頼 CA との突合せ)・
-  スキル ID を検証します。検証の中身は「Worker API 仕様」の通りです。
+  (有効期限・`echo-api.amazon.com` の SAN・リンク検証・事前信頼 CA との突合せ・
+  中間 CA の CA 制約と署名用途・pathLen)・スキル ID を検証します。検証の中身は「Worker API 仕様」の通りです。
 - 公開前に Test タブの全発話とルーティンの再試行、D1 の上限到達時の挙動を確認します。
 
 ## 料金
