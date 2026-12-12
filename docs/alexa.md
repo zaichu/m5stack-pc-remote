@@ -168,24 +168,13 @@ M5Stack の取り出し実装(#311)はこの仕様に従います。
 Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本):
 
 1. `SignatureCertChainUrl` が `https://s3.amazonaws.com/echo.api/` 配下であること。
-2. 証明書の有効期間内であること。SAN に `echo-api.amazon.com` が含まれること。鍵が RSA であること。
-3. 提示されたチェーンの各署名が親鍵で検証でき、チェーン内に事前信頼の
-   CA(公開鍵ハッシュをコードに固定)を含むこと。
-   固定値は 2026-12-12 に `https://s3.amazonaws.com/echo.api/echo-api-cert.pem`
-   の実チェーン(最上位の `VeriSign Class 3 Public Primary Certification Authority - G5`
-   の公開鍵)から取得した。
-   Amazon が正規に切り替えたら固定値を更新して redeploy する。
-   なお実チェーンはルート自体を配らないため、自己署名までの検証はしない。
-4. チェーン内の全証明書が有効期間内であること。
-   中間 CA には basicConstraints の CA フラグが必須で、keyUsage があれば
-   keyCertSign を含むこと。pathLen 制約も辿って確認する。
-5. `Signature-256` ヘッダーの RSA-SHA256 署名が本文と一致すること。
-   旧形式の `Signature` ヘッダーしか無い呼び出しは RSA-SHA1 で検証します。
-6. 本文のスキル ID(`context.System.application.applicationId`)が
+   取得元はこの許可リストで保証するため、証明書はリクエストのたびに取り直します。
+   D1 への保存はしません。
+2. 先頭の証明書の有効期間内であること。SAN に `echo-api.amazon.com` が含まれること。鍵が RSA であること。
+3. `Signature-256` ヘッダーの RSA-SHA256 署名が本文と一致すること。
+4. 本文のスキル ID(`context.System.application.applicationId`)が
    `ALEXA_SKILL_ID` と一致すること。
-7. 本文の `request.timestamp` が現在時刻の前後 150 秒以内であること。
-8. 証明書は URL 単位で D1 に 24 時間キャッシュします。
-   キャッシュ利用時も毎回 1〜7 の検証を行います。
+5. 本文の `request.timestamp` が現在時刻の前後 150 秒以内であること。
 
 ## 公開する場合
 
@@ -195,9 +184,8 @@ Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本)
 - 公開申請にはスキルアイコン、説明文、プライバシーポリシー URL、利用規約 URL、
   配布対象国が要ります。テスト手順書も求められます。
 - 認定ではエンドポイントのセキュリティ検証(署名・時刻・証明書の確認)が審査されます。
-  本 Worker は署名(`Signature-256` 優先、旧 `Signature` は互換)・時刻・証明書チェーン
-  (有効期限・`echo-api.amazon.com` の SAN・リンク検証・事前信頼 CA との突合せ・
-  中間 CA の CA 制約と署名用途・pathLen)・スキル ID を検証します。検証の中身は「Worker API 仕様」の通りです。
+  本 Worker は `Signature-256` の署名・時刻・先頭証明書
+  (有効期限・`echo-api.amazon.com` の SAN・RSA 鍵)・スキル ID を検証します。検証の中身は「Worker API 仕様」の通りです。
 - 公開前に Test タブの全発話とルーティンの再試行、D1 の上限到達時の挙動を確認します。
 
 ## 料金
@@ -214,8 +202,7 @@ D1 無料枠(読み500万行/日・書き10万行/日)に十分収まります�
 | `POST /command` が 401 | `ALEXA_WORKER_SECRET` が wrangler 側と手元の環境変数で一致しているか |
 | `GET /command` が 401 | M5Stack の時計(NTP)、nonce の使い回し、署名対象の path と空ボディ |
 | いつも `{"command":null}` | 置いた命令が 60 秒以内か、D1 マイグレーションの適用済みか |
-| スキルが黙る・400が多い | エンドポイント URL の `/alexa`、対話モデルの Build 済みか、スキル ID の登録 |
-| 証明書チェーン不一致で 400 | Amazon 側の正規切り替えの可能性。「Worker API 仕様」の固定値を更新して redeploy し、直らなければ戻す |
+| スキルが黙る・400が多い | エンドポイント URL の `/alexa`、対話モデルの Build 済みか、スキル ID の登録、証明書 URL の到達性 |
 | ルーティンが反応しない | 呼び出し名と対話モデルの Build 済みか、カスタム動作の文 |
 | D1 の上限エラー | 無料枠超過。取り出し間隔を伸ばすか、有料化せず失敗として扱う |
 

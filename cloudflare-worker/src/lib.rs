@@ -7,7 +7,6 @@ pub const ALEXA_PATH: &str = "/alexa";
 pub const MAX_BODY_BYTES: usize = 256;
 pub const MAX_ALEXA_BODY_BYTES: usize = 8192;
 pub const ALEXA_TIMESTAMP_SKEW_SECS: i64 = 150;
-pub const ALEXA_CERT_CACHE_SECS: i64 = 86400;
 pub const NONCE_KEEP_SECS: i64 = 600;
 
 pub const SQL_UPSERT_PENDING: &str = "INSERT INTO pending_command (id, command, created_at) VALUES (1, ?1, ?2) ON CONFLICT (id) DO UPDATE SET command = excluded.command, created_at = excluded.created_at";
@@ -18,11 +17,6 @@ pub const SQL_TAKE_PENDING: &str =
 pub const SQL_FIND_NONCE: &str = "SELECT 1 FROM seen_nonces WHERE nonce = ?1";
 pub const SQL_INSERT_NONCE: &str = "INSERT INTO seen_nonces (nonce, created_at) VALUES (?1, ?2)";
 pub const SQL_CLEANUP_NONCES: &str = "DELETE FROM seen_nonces WHERE created_at < ?1";
-pub const SQL_FIND_CERT: &str = "SELECT pem, fetched_at FROM alexa_certs WHERE url = ?1";
-pub const SQL_UPSERT_CERT: &str = "INSERT INTO alexa_certs (url, pem, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT (url) DO UPDATE SET pem = excluded.pem, fetched_at = excluded.fetched_at";
-
-pub const TRUSTED_CHAIN_CA_SPKI_SHA256: &str =
-    "25b41b506e4930952823a6eb9f1d31def645ea38a5c6c6a96d71957e384df058";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutError {
@@ -126,20 +120,6 @@ pub fn verify_alexa_signature(public_key_pkcs1_der: &[u8], body: &[u8], signatur
         .is_ok()
 }
 
-pub fn verify_alexa_signature_legacy(
-    public_key_pkcs1_der: &[u8],
-    body: &[u8],
-    signature: &[u8],
-) -> bool {
-    use rsa::pkcs1::DecodeRsaPublicKey;
-    let Ok(public_key) = rsa::PublicKey::from_pkcs1_der(public_key_pkcs1_der) else {
-        return false;
-    };
-    public_key
-        .pkcs1v15_verify::<sha1::Sha1>(body, signature)
-        .is_ok()
-}
-
 pub const fn d1_int(value: i64) -> f64 {
     value as f64
 }
@@ -171,102 +151,12 @@ pub fn leaf_cert_rsa_public_key(cert_der: &[u8], now_unix: i64) -> Option<Vec<u8
     Some(spki.subject_public_key.data.as_ref().to_vec())
 }
 
-pub const fn cert_cache_fresh(fetched_at: i64, now_unix: i64) -> bool {
-    now_unix.saturating_sub(fetched_at) <= ALEXA_CERT_CACHE_SECS
-}
-
-pub fn root_spki_sha256_hex(root_spki_der: &[u8]) -> String {
-    use rsa::sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
-    hasher.update(root_spki_der);
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        hex.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
-        hex.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
-    }
-    hex
-}
-
-pub fn verify_cert_chain(
-    chain_der: &[Vec<u8>],
-    trusted_spki_sha256_hex: &str,
-    now_unix: i64,
-) -> Option<Vec<u8>> {
-    use x509_parser::prelude::*;
-    if chain_der.is_empty() {
+pub fn parse_leaf_pem(chain_pem: &str) -> Option<Vec<u8>> {
+    let first = pem::parse(chain_pem).ok()?;
+    if first.tag() != "CERTIFICATE" {
         return None;
     }
-    let mut certs = Vec::with_capacity(chain_der.len());
-    for der in chain_der {
-        let (_, cert) = X509Certificate::from_der(der).ok()?;
-        certs.push(cert);
-    }
-    let now = ASN1Time::from_timestamp(now_unix).ok()?;
-    for cert in &certs {
-        if !cert.validity().is_valid_at(now) {
-            return None;
-        }
-    }
-    for pair in certs.windows(2) {
-        if !cert_signed_by(&pair[0], &pair[1]) {
-            return None;
-        }
-    }
-    for (depth, issuer) in certs.iter().enumerate().skip(1) {
-        let constraints = issuer.basic_constraints().ok()??;
-        if !constraints.value.ca {
-            return None;
-        }
-        if let Some(limit) = constraints.value.path_len_constraint {
-            let below = depth.saturating_sub(1);
-            if u32::try_from(below).is_ok_and(|below| limit < below) {
-                return None;
-            }
-        }
-        if issuer
-            .key_usage()
-            .ok()?
-            .is_some_and(|usage| !usage.value.key_cert_sign())
-        {
-            return None;
-        }
-    }
-    let trusted = certs.iter().skip(1).any(|cert| {
-        let spki: &[u8] = cert.tbs_certificate.subject_pki.raw;
-        root_spki_sha256_hex(spki) == trusted_spki_sha256_hex
-    });
-    if !trusted {
-        return None;
-    }
-    Some(chain_der[0].clone())
-}
-
-fn cert_signed_by(
-    child: &x509_parser::certificate::X509Certificate<'_>,
-    issuer: &x509_parser::certificate::X509Certificate<'_>,
-) -> bool {
-    let issuer_spki = &issuer.tbs_certificate.subject_pki;
-    if issuer_spki.algorithm.algorithm.to_id_string() != "1.2.840.113549.1.1.1" {
-        return false;
-    }
-    let public_key = issuer_spki.subject_public_key.data.as_ref();
-    let signed: &[u8] = child.tbs_certificate.as_ref();
-    let signature = child.signature_value.data.as_ref();
-    match child.signature_algorithm.algorithm.to_id_string().as_str() {
-        "1.2.840.113549.1.1.11" => verify_alexa_signature(public_key, signed, signature),
-        "1.2.840.113549.1.1.5" => verify_alexa_signature_legacy(public_key, signed, signature),
-        _ => false,
-    }
-}
-
-pub fn parse_chain_pems(chain_pem: &str) -> Vec<Vec<u8>> {
-    pem::parse_many(chain_pem)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|block| block.tag() == "CERTIFICATE")
-        .map(|block| block.into_contents())
-        .collect()
+    Some(first.into_contents())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -495,12 +385,6 @@ mod entry {
         created_at: i64,
     }
 
-    #[derive(serde::Deserialize)]
-    struct CertRow {
-        pem: String,
-        fetched_at: i64,
-    }
-
     #[event(fetch)]
     pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
@@ -598,21 +482,16 @@ mod entry {
 
     async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
         let headers = req.headers();
-        let signature_256 = headers
+        let signature = headers
             .get("signature-256")?
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
-        let signature_legacy = headers
-            .get("signature")?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
         let cert_url = headers
             .get("signaturecertchainurl")?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
-        let (signature, use_sha256, cert_url) = match (signature_256, signature_legacy, cert_url) {
-            (Some(signature), _, Some(cert_url)) => (signature, true, cert_url),
-            (None, Some(signature), Some(cert_url)) => (signature, false, cert_url),
+        let (signature, cert_url) = match (signature, cert_url) {
+            (Some(signature), Some(cert_url)) => (signature, cert_url),
             _ => return Response::error("bad request", 400),
         };
         if !alexa_cert_url_ok(&cert_url) {
@@ -637,21 +516,13 @@ mod entry {
         let Some(signature) = decode_alexa_signature(&signature) else {
             return Response::error("bad request", 400);
         };
-        let Some(chain) = cached_or_fetch_chain(env, &cert_url, now).await? else {
-            return Response::error("bad request", 400);
-        };
-        let Some(leaf_der) = verify_cert_chain(&chain, TRUSTED_CHAIN_CA_SPKI_SHA256, now) else {
+        let Some(leaf_der) = fetch_leaf_cert(&cert_url).await? else {
             return Response::error("bad request", 400);
         };
         let Some(public_key) = leaf_cert_rsa_public_key(&leaf_der, now) else {
             return Response::error("bad request", 400);
         };
-        let verified = if use_sha256 {
-            verify_alexa_signature(&public_key, body.as_bytes(), &signature)
-        } else {
-            verify_alexa_signature_legacy(&public_key, body.as_bytes(), &signature)
-        };
-        if !verified {
+        if !verify_alexa_signature(&public_key, body.as_bytes(), &signature) {
             return Response::error("bad request", 400);
         }
         let (store, speech) = plan_alexa(
@@ -671,42 +542,13 @@ mod entry {
         Response::from_json(&json)
     }
 
-    async fn cached_or_fetch_chain(
-        env: &Env,
-        cert_url: &str,
-        now: i64,
-    ) -> Result<Option<Vec<Vec<u8>>>> {
-        let db = env.d1(DB_BINDING)?;
-        if let Some(row) = db
-            .prepare(SQL_FIND_CERT)
-            .bind(&[JsValue::from(cert_url)])?
-            .first::<CertRow>(None)
-            .await?
-            && cert_cache_fresh(row.fetched_at, now)
-        {
-            let cached = parse_chain_pems(&row.pem);
-            if !cached.is_empty() {
-                return Ok(Some(cached));
-            }
-        }
+    async fn fetch_leaf_cert(cert_url: &str) -> Result<Option<Vec<u8>>> {
         let parsed = match Url::parse(cert_url) {
             Ok(url) => url,
             Err(_) => return Ok(None),
         };
         let text = Fetch::Url(parsed).send().await?.text().await?;
-        let chain = parse_chain_pems(&text);
-        if chain.is_empty() {
-            return Ok(None);
-        }
-        db.prepare(SQL_UPSERT_CERT)
-            .bind(&[
-                JsValue::from(cert_url),
-                JsValue::from(text.as_str()),
-                JsValue::from(d1_int(now)),
-            ])?
-            .run()
-            .await?;
-        Ok(Some(chain))
+        Ok(parse_leaf_pem(&text))
     }
 }
 
@@ -995,261 +837,6 @@ mod tests {
     }
 
     #[test]
-    fn root_spki_hash_is_stable_hex() {
-        let first = root_spki_sha256_hex(b"root-a");
-        let second = root_spki_sha256_hex(b"root-a");
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 64);
-        assert_ne!(first, root_spki_sha256_hex(b"root-b"));
-    }
-
-    #[test]
-    fn parse_chain_pems_reads_every_certificate_block() {
-        let first = rsa_test_cert_pem(vec!["a.example.com".to_string()]);
-        let second = rsa_test_cert_pem(vec!["b.example.com".to_string()]);
-        let chain = parse_chain_pems(&format!("{first}\n{second}"));
-        assert_eq!(chain.len(), 2);
-        assert!(parse_chain_pems("not pem").is_empty());
-        assert!(parse_chain_pems("").is_empty());
-    }
-
-    fn rsa_test_spki_der(private: &rsa::PrivateKey) -> Vec<u8> {
-        use rsa::pkcs8::EncodePublicKey;
-        EncodePublicKey::to_public_key_der(&private.to_public_key())
-            .unwrap()
-            .as_bytes()
-            .to_vec()
-    }
-
-    fn rsa_test_cert_pem(sans: Vec<String>) -> String {
-        let params = rcgen::CertificateParams::new(sans).unwrap();
-        params
-            .self_signed(&RsaTestSigner::generate())
-            .unwrap()
-            .pem()
-    }
-
-    fn rsa_test_ca(
-        sans: Vec<String>,
-        path_len: Option<u8>,
-        usages: Vec<rcgen::KeyUsagePurpose>,
-    ) -> (Vec<u8>, Vec<u8>, rcgen::Issuer<'static, RsaTestSigner>) {
-        let key = rsa_test_key();
-        let public_der = rsa_test_public_der(&key);
-        let spki = rsa_test_spki_der(&key);
-        let signer = RsaTestSigner { key, public_der };
-        let mut params = rcgen::CertificateParams::new(sans).unwrap();
-        params.is_ca = match path_len {
-            Some(limit) => rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(limit)),
-            None => rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained),
-        };
-        params.key_usages = usages;
-        let der = params.self_signed(&signer).unwrap().der().to_vec();
-        let issuer = rcgen::Issuer::new(params, signer);
-        (der, spki, issuer)
-    }
-
-    fn ca_usages() -> Vec<rcgen::KeyUsagePurpose> {
-        use rcgen::KeyUsagePurpose::*;
-        vec![DigitalSignature, KeyCertSign, CrlSign]
-    }
-
-    fn rsa_test_leaf(
-        issuer: &rcgen::Issuer<RsaTestSigner>,
-        sans: Vec<String>,
-    ) -> (Vec<u8>, RsaTestSigner) {
-        let signer = RsaTestSigner::generate();
-        let params = rcgen::CertificateParams::new(sans).unwrap();
-        let der = params.signed_by(&signer, issuer).unwrap().der().to_vec();
-        (der, signer)
-    }
-
-    #[test]
-    fn cert_chain_links_must_verify_against_pinned_ca() {
-        let ca_usages = ca_usages();
-        let (root_der, root_spki, root_issuer) = rsa_test_ca(
-            vec!["root.example.com".to_string()],
-            None,
-            ca_usages.clone(),
-        );
-        let (leaf_der, _) = rsa_test_leaf(&root_issuer, vec!["echo-api.amazon.com".to_string()]);
-        let trusted = root_spki_sha256_hex(&root_spki);
-        let chain = [leaf_der.clone(), root_der.clone()];
-        assert_eq!(
-            verify_cert_chain(&chain, &trusted, TIMESTAMP),
-            Some(leaf_der.clone())
-        );
-
-        assert_eq!(verify_cert_chain(&chain, "wrong", TIMESTAMP), None);
-
-        let mut tampered = leaf_der.clone();
-        tampered[10] ^= 0xff;
-        assert_eq!(
-            verify_cert_chain(&[tampered, root_der.clone()], &trusted, TIMESTAMP),
-            None
-        );
-
-        assert_eq!(
-            verify_cert_chain(&[root_der.clone(), leaf_der.clone()], &trusted, TIMESTAMP),
-            None
-        );
-
-        assert_eq!(
-            verify_cert_chain(std::slice::from_ref(&leaf_der), &trusted, TIMESTAMP),
-            None
-        );
-
-        assert_eq!(verify_cert_chain(&[], &trusted, TIMESTAMP), None);
-        assert_eq!(
-            verify_cert_chain(&[b"bogus".to_vec()], &trusted, TIMESTAMP),
-            None
-        );
-    }
-
-    #[test]
-    fn cert_chain_rejects_expired_leaf() {
-        let (_, _, root_issuer) =
-            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
-        let mut params =
-            rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]).unwrap();
-        params.not_after = time::OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
-        let signer = RsaTestSigner::generate();
-        let leaf_der = params
-            .signed_by(&signer, &root_issuer)
-            .unwrap()
-            .der()
-            .to_vec();
-        let (_, root_spki, _) =
-            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
-        let trusted = root_spki_sha256_hex(&root_spki);
-        assert_eq!(
-            verify_cert_chain(std::slice::from_ref(&leaf_der), &trusted, TIMESTAMP),
-            None
-        );
-    }
-
-    #[test]
-    fn cert_chain_rejects_non_ca_intermediate() {
-        let (_, _, root_issuer) =
-            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
-        let mid_signer = RsaTestSigner::generate();
-        let mid_params =
-            rcgen::CertificateParams::new(vec!["mid.example.com".to_string()]).unwrap();
-        let mid_der = mid_params
-            .signed_by(&mid_signer, &root_issuer)
-            .unwrap()
-            .der()
-            .to_vec();
-        let mid_issuer = rcgen::Issuer::new(mid_params, mid_signer);
-        let (leaf_der, _) = rsa_test_leaf(&mid_issuer, vec!["echo-api.amazon.com".to_string()]);
-        let (_, root_spki, _) =
-            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
-        let trusted = root_spki_sha256_hex(&root_spki);
-        assert_eq!(
-            verify_cert_chain(&[leaf_der, mid_der], &trusted, TIMESTAMP),
-            None
-        );
-    }
-
-    #[test]
-    fn cert_chain_rejects_issuer_without_key_cert_sign() {
-        use rcgen::KeyUsagePurpose::*;
-        let (_, _, root_issuer) = rsa_test_ca(
-            vec!["root.example.com".to_string()],
-            None,
-            vec![DigitalSignature, CrlSign],
-        );
-        let (leaf_der, _) = rsa_test_leaf(&root_issuer, vec!["echo-api.amazon.com".to_string()]);
-        let (_, root_spki, _) = rsa_test_ca(
-            vec!["root.example.com".to_string()],
-            None,
-            vec![DigitalSignature, CrlSign],
-        );
-        let trusted = root_spki_sha256_hex(&root_spki);
-        assert_eq!(
-            verify_cert_chain(std::slice::from_ref(&leaf_der), &trusted, TIMESTAMP),
-            None
-        );
-    }
-
-    #[test]
-    fn three_level_chain_verifies_against_pinned_intermediate() {
-        let (root_der, _, root_issuer) =
-            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
-        let inter_key = rsa_test_key();
-        let inter_spki = rsa_test_spki_der(&inter_key);
-        let inter_pkcs1 = rsa_test_public_der(&inter_key);
-        let inter_signer = RsaTestSigner {
-            key: inter_key,
-            public_der: inter_pkcs1,
-        };
-        let mut inter_params =
-            rcgen::CertificateParams::new(vec!["inter.example.com".to_string()]).unwrap();
-        inter_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
-        inter_params.key_usages = ca_usages();
-        let inter_der = inter_params
-            .signed_by(&inter_signer, &root_issuer)
-            .unwrap()
-            .der()
-            .to_vec();
-        let inter_issuer = rcgen::Issuer::new(inter_params, inter_signer);
-
-        let (leaf_der, _) = rsa_test_leaf(&inter_issuer, vec!["echo-api.amazon.com".to_string()]);
-
-        let chain = [leaf_der.clone(), inter_der, root_der];
-        let pin = root_spki_sha256_hex(&inter_spki);
-        assert_eq!(verify_cert_chain(&chain, &pin, TIMESTAMP), Some(leaf_der));
-        assert_eq!(verify_cert_chain(&chain, "wrong", TIMESTAMP), None);
-    }
-
-    #[test]
-    fn cert_chain_rejects_path_len_violation() {
-        let (_, _, root_issuer) =
-            rsa_test_ca(vec!["root.example.com".to_string()], None, ca_usages());
-        let mid_key = rsa_test_key();
-        let mid_spki = rsa_test_spki_der(&mid_key);
-        let mid_pkcs1 = rsa_test_public_der(&mid_key);
-        let mid_signer = RsaTestSigner {
-            key: mid_key,
-            public_der: mid_pkcs1,
-        };
-        let mut mid_params =
-            rcgen::CertificateParams::new(vec!["mid.example.com".to_string()]).unwrap();
-        mid_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
-        mid_params.key_usages = ca_usages();
-        let mid_der = mid_params
-            .signed_by(&mid_signer, &root_issuer)
-            .unwrap()
-            .der()
-            .to_vec();
-        let mid_issuer = rcgen::Issuer::new(mid_params, mid_signer);
-
-        let sub_key = rsa_test_key();
-        let sub_pkcs1 = rsa_test_public_der(&sub_key);
-        let sub_signer = RsaTestSigner {
-            key: sub_key,
-            public_der: sub_pkcs1,
-        };
-        let mut sub_params =
-            rcgen::CertificateParams::new(vec!["sub.example.com".to_string()]).unwrap();
-        sub_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        sub_params.key_usages = ca_usages();
-        let sub_der = sub_params
-            .signed_by(&sub_signer, &mid_issuer)
-            .unwrap()
-            .der()
-            .to_vec();
-        let sub_issuer = rcgen::Issuer::new(sub_params, sub_signer);
-
-        let (leaf_der, _) = rsa_test_leaf(&sub_issuer, vec!["echo-api.amazon.com".to_string()]);
-        let pin = root_spki_sha256_hex(&mid_spki);
-        assert_eq!(
-            verify_cert_chain(&[leaf_der, sub_der, mid_der], &pin, TIMESTAMP),
-            None
-        );
-    }
-
-    #[test]
     fn parse_alexa_request_rejects_broken_shapes() {
         assert_eq!(
             parse_alexa_request(b"not json"),
@@ -1263,13 +850,6 @@ mod tests {
             parse_alexa_request(br#"{"request":{"type":""}}"#),
             Err(AlexaParseError::UnknownShape)
         );
-    }
-
-    #[test]
-    fn cert_cache_freshness_matches_ttl() {
-        assert!(cert_cache_fresh(1_000, 1_000 + ALEXA_CERT_CACHE_SECS));
-        assert!(!cert_cache_fresh(1_000, 1_000 + ALEXA_CERT_CACHE_SECS + 1));
-        assert!(cert_cache_fresh(2_000, 1_000));
     }
 
     #[test]
@@ -1346,29 +926,6 @@ mod tests {
         ));
         assert!(!verify_alexa_signature(&public_der, body, b"bogus"));
         assert!(!verify_alexa_signature(b"bogus", body, signature.as_ref()));
-    }
-
-    #[test]
-    fn alexa_signature_legacy_verifies_rsa_sha1_over_body() {
-        let private = rsa_test_key();
-        let public_der = rsa_test_public_der(&private);
-        let body = br#"{"version":"1.0"}"#;
-        let signature = private.pkcs1v15_sign::<sha1::Sha1>(body).unwrap();
-        assert!(verify_alexa_signature_legacy(
-            &public_der,
-            body,
-            signature.as_ref()
-        ));
-        assert!(!verify_alexa_signature_legacy(
-            &public_der,
-            b"tampered",
-            signature.as_ref()
-        ));
-        assert!(!verify_alexa_signature(
-            &public_der,
-            body,
-            signature.as_ref()
-        ));
     }
 
     #[test]
