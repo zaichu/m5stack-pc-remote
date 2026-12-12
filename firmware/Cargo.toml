@@ -64,6 +64,9 @@ partition-defaults = { path = "partition-defaults" }
 esp_idf_version = "v5.3.2"
 esp_idf_sdkconfig_defaults = ["sdkconfig.defaults", "sdkconfig.partition-table.defaults"]
 
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_websocket_client", version = "1.1.0" }
+
 [profile.release]
 opt-level = "s"
 

@@ -1,11 +1,9 @@
 #[cfg(target_arch = "wasm32")]
 use alexa_command::PUT_PATH;
 use alexa_command::{
-    AlexaCommand, PUSH_DO_NAME, TAKE_METHOD, TAKE_PATH, WS_ALLOWED_SKEW_SECS, WS_METHOD, WS_PATH,
-    bearer_matches,
+    AlexaCommand, PUSH_DO_NAME, WS_ALLOWED_SKEW_SECS, WS_METHOD, WS_PATH, bearer_matches,
 };
 
-pub const DB_BINDING: &str = "COMMANDS_DB";
 pub const DO_BINDING: &str = "PUSH_DO";
 pub const ALEXA_PATH: &str = "/alexa";
 pub const PUSH_PATH: &str = "/push";
@@ -13,16 +11,6 @@ pub const NOT_CONNECTED_TEXT: &str = "PCリモコンにつながっていませ�
 pub const MAX_BODY_BYTES: usize = 256;
 pub const MAX_ALEXA_BODY_BYTES: usize = 8192;
 pub const ALEXA_TIMESTAMP_SKEW_SECS: i64 = 150;
-pub const NONCE_KEEP_SECS: i64 = 600;
-
-pub const SQL_UPSERT_PENDING: &str = "INSERT INTO pending_command (id, command, created_at) VALUES (1, ?1, ?2) ON CONFLICT (id) DO UPDATE SET command = excluded.command, created_at = excluded.created_at";
-pub const SQL_CLEANUP_EXPIRED: &str =
-    "DELETE FROM pending_command WHERE id = 1 AND created_at < ?1";
-pub const SQL_TAKE_PENDING: &str =
-    "DELETE FROM pending_command WHERE id = 1 RETURNING command, created_at";
-pub const SQL_FIND_NONCE: &str = "SELECT 1 FROM seen_nonces WHERE nonce = ?1";
-pub const SQL_INSERT_NONCE: &str = "INSERT INTO seen_nonces (nonce, created_at) VALUES (?1, ?2)";
-pub const SQL_CLEANUP_NONCES: &str = "DELETE FROM seen_nonces WHERE created_at < ?1";
 
 pub const DO_NAME: &str = PUSH_DO_NAME;
 
@@ -168,23 +156,6 @@ pub fn is_nonce_syntax_ok(nonce: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' || *b == b'.')
 }
 
-pub fn verify_take_signature(
-    secret: &[u8],
-    timestamp: i64,
-    nonce: &str,
-    signature_hex: &str,
-) -> bool {
-    pc_remote_signing::verify_signature(
-        secret,
-        TAKE_METHOD,
-        TAKE_PATH,
-        timestamp,
-        nonce,
-        b"",
-        signature_hex,
-    )
-}
-
 pub fn alexa_cert_url_ok(url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(url) else {
         return false;
@@ -231,10 +202,6 @@ pub fn verify_alexa_signature(public_key_pkcs1_der: &[u8], body: &[u8], signatur
     public_key
         .pkcs1v15_verify::<sha2::Sha256>(body, signature)
         .is_ok()
-}
-
-pub const fn d1_int(value: i64) -> f64 {
-    value as f64
 }
 
 pub fn leaf_cert_rsa_public_key(cert_der: &[u8], now_unix: i64) -> Option<Vec<u8>> {
@@ -480,7 +447,6 @@ pub fn alexa_response_json(speech: &AlexaSpeech) -> String {
 #[cfg(target_arch = "wasm32")]
 mod entry {
     use super::*;
-    use alexa_command::{COMMAND_TTL_SECS, is_timestamp_fresh};
     use worker::wasm_bindgen::JsValue;
     use worker::{
         Context, DurableObject, Env, Fetch, Method, Request, RequestInit, Response, Result, State,
@@ -643,18 +609,11 @@ mod entry {
         (worker::Date::now().as_millis() / 1000) as i64
     }
 
-    #[derive(serde::Deserialize)]
-    struct TakenRow {
-        command: String,
-        created_at: i64,
-    }
-
     #[event(fetch)]
     pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
         match (req.method(), path.as_str()) {
             (Method::Post, PUT_PATH) => handle_put(req, &env).await,
-            (Method::Get, TAKE_PATH) => handle_take(&req, &env).await,
             (Method::Post, ALEXA_PATH) => handle_alexa(req, &env).await,
             (Method::Get, WS_PATH) => {
                 env.durable_object(DO_BINDING)?
@@ -684,70 +643,8 @@ mod entry {
             Err(_) => return Response::error("bad request", 400),
         };
         let now = now_unix();
-        env.d1(DB_BINDING)?
-            .prepare(SQL_UPSERT_PENDING)
-            .bind(&[JsValue::from(command.as_str()), JsValue::from(d1_int(now))])?
-            .run()
-            .await?;
         let _ = forward_to_push(&env, command, now).await;
         Response::from_json(&serde_json::json!({ "ok": true }))
-    }
-
-    async fn handle_take(req: &Request, env: &Env) -> Result<Response> {
-        let headers = req.headers();
-        let timestamp = headers
-            .get("x-timestamp")?
-            .and_then(|value| value.trim().parse::<i64>().ok());
-        let nonce = headers
-            .get("x-nonce")?
-            .map(|value| value.trim().to_string());
-        let signature = headers
-            .get("x-signature")?
-            .map(|value| value.trim().to_string());
-        let (timestamp, nonce, signature) = match (timestamp, nonce, signature) {
-            (Some(timestamp), Some(nonce), Some(signature)) => (timestamp, nonce, signature),
-            _ => return Response::error("unauthorized", 401),
-        };
-        if !is_nonce_syntax_ok(&nonce) {
-            return Response::error("unauthorized", 401);
-        }
-        let now = now_unix();
-        if !is_timestamp_fresh(timestamp, now) {
-            return Response::error("unauthorized", 401);
-        }
-        let bridge_secret = env.secret(BRIDGE_SECRET_BINDING)?.to_string();
-        if !verify_take_signature(bridge_secret.as_bytes(), timestamp, &nonce, &signature) {
-            return Response::error("unauthorized", 401);
-        }
-        let db = env.d1(DB_BINDING)?;
-        if db
-            .prepare(SQL_FIND_NONCE)
-            .bind(&[JsValue::from(nonce.as_str())])?
-            .first::<serde_json::Value>(None)
-            .await?
-            .is_some()
-        {
-            return Response::error("unauthorized", 401);
-        }
-        db.prepare(SQL_INSERT_NONCE)
-            .bind(&[JsValue::from(nonce.as_str()), JsValue::from(d1_int(now))])?
-            .run()
-            .await?;
-        db.prepare(SQL_CLEANUP_EXPIRED)
-            .bind(&[JsValue::from(d1_int(now - COMMAND_TTL_SECS))])?
-            .run()
-            .await?;
-        db.prepare(SQL_CLEANUP_NONCES)
-            .bind(&[JsValue::from(d1_int(now - NONCE_KEEP_SECS))])?
-            .run()
-            .await?;
-        match db.prepare(SQL_TAKE_PENDING).first::<TakenRow>(None).await? {
-            Some(row) => Response::from_json(&serde_json::json!({
-                "command": row.command,
-                "created_at": row.created_at,
-            })),
-            None => Response::from_json(&serde_json::json!({ "command": null })),
-        }
     }
 
     async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
@@ -828,13 +725,8 @@ mod tests {
 
     const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
     const TIMESTAMP: i64 = 1_700_000_000;
-    const NONCE: &str = "take-nonce-1";
+    const NONCE: &str = "ws-nonce-1";
     const SKILL_SECRET: &str = "replace-with-alexa-worker-secret";
-
-    fn sign_take(timestamp: i64, nonce: &str, body: &[u8]) -> String {
-        sign_request_result(SECRET, TAKE_METHOD, TAKE_PATH, timestamp, nonce, body)
-            .expect("test HMAC initialization succeeds")
-    }
 
     #[test]
     fn parse_put_body_accepts_the_three_commands() {
@@ -888,38 +780,6 @@ mod tests {
         assert!(!is_bearer_authorized(SKILL_SECRET, SKILL_SECRET));
         assert!(!is_bearer_authorized("", SKILL_SECRET));
         assert!(!is_bearer_authorized("Bearer ", SKILL_SECRET));
-    }
-
-    #[test]
-    fn take_signature_binds_method_path_and_body() {
-        let signature = sign_take(TIMESTAMP, NONCE, b"");
-        assert!(verify_take_signature(SECRET, TIMESTAMP, NONCE, &signature));
-        assert!(!verify_take_signature(
-            b"wrong-secret-wrong-secret-wrong12",
-            TIMESTAMP,
-            NONCE,
-            &signature
-        ));
-        assert!(!verify_take_signature(
-            SECRET,
-            TIMESTAMP,
-            "other-nonce",
-            &signature
-        ));
-        assert!(!verify_take_signature(
-            SECRET,
-            TIMESTAMP,
-            NONCE,
-            &sign_take(TIMESTAMP, NONCE, b"{}")
-        ));
-        assert!(!verify_take_signature(SECRET, TIMESTAMP, NONCE, "not-hex"));
-    }
-
-    #[test]
-    fn take_signature_rejects_reused_bridge_signatures() {
-        let reboot = sign_request_result(SECRET, "POST", "/reboot", TIMESTAMP, NONCE, b"")
-            .expect("test HMAC initialization succeeds");
-        assert!(!verify_take_signature(SECRET, TIMESTAMP, NONCE, &reboot));
     }
 
     #[test]
@@ -1098,13 +958,6 @@ mod tests {
     }
 
     #[test]
-    fn d1_int_keeps_unix_timestamps_exact() {
-        assert_eq!(d1_int(1_700_000_000), 1_700_000_000.0);
-        assert_eq!(d1_int(0), 0.0);
-        assert_eq!(d1_int(9_007_199_254_740_991), 9_007_199_254_740_991.0);
-    }
-
-    #[test]
     fn parse_alexa_request_rejects_broken_shapes() {
         assert_eq!(
             parse_alexa_request(b"not json"),
@@ -1268,13 +1121,9 @@ mod tests {
             &signature
         ));
         assert!(!verify_ws_signature(SECRET, TIMESTAMP, NONCE, "not-hex"));
-        assert!(!verify_take_signature(SECRET, TIMESTAMP, NONCE, &signature));
-        assert!(!verify_ws_signature(
-            SECRET,
-            TIMESTAMP,
-            NONCE,
-            &sign_take(TIMESTAMP, NONCE, b"")
-        ));
+        let reboot = sign_request_result(SECRET, "POST", "/reboot", TIMESTAMP, NONCE, b"")
+            .expect("test HMAC initialization succeeds");
+        assert!(!verify_ws_signature(SECRET, TIMESTAMP, NONCE, &reboot));
     }
 
     #[test]
@@ -1323,11 +1172,11 @@ mod tests {
     }
 
     #[test]
-    fn push_message_round_trips_through_take_response() {
+    fn push_message_round_trips_through_push_parser() {
         for command in AlexaCommand::ALL {
             let raw = push_message(command, TIMESTAMP);
-            let pending = alexa_command::parse_take_response(raw.as_bytes())
-                .expect("push message keeps take shape");
+            let pending = alexa_command::parse_push_message(raw.as_bytes())
+                .expect("push message keeps push shape");
             assert_eq!(pending.command, command);
             assert_eq!(pending.created_at, TIMESTAMP);
         }

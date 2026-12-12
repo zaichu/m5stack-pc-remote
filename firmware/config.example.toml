@@ -42,5 +42,5 @@ timezone_offset_hours = 9
 # 0%を消灯の意味にはしない(消灯はスリープ機能の役割)。下限電圧は実機で追い込む前提の暫定値。
 brightness = 100
 
-# Alexa Workerの取り出し先(任意)。空ならAlexa取り出しは無効になる。
+# Alexa WorkerのWebSocket接続先(任意)。空ならAlexa受け取りは無効になる。
 alexa_worker_url = ""

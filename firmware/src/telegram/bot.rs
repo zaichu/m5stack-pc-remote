@@ -239,8 +239,6 @@ pub struct Client {
     sleep_watch: SharedSleepWatch,
     /// 未許可アクセスの検知数と、直近でアラートを送った時刻。
     unauthorized_alerts: AlertThrottle,
-    alexa_last: Option<alexa_command::PendingCommand>,
-    alexa_next_at: Instant,
 }
 impl Client {
     #[allow(clippy::too_many_arguments)]
@@ -271,8 +269,6 @@ impl Client {
             sleep_watch,
             // 抑制ポリシー(閾値・間隔)はbridgeと共有する。
             unauthorized_alerts: AlertThrottle::default(),
-            alexa_last: None,
-            alexa_next_at: Instant::now(),
         }
     }
 
@@ -1168,14 +1164,7 @@ impl Client {
         // 誰かが別の値で呼んだ設定を引きずってcallback_queryが届かなくなり得るため、
         // 必要な種類を毎回明示する。値はJSON配列をpercent-encodeした固定文字列。
         const ALLOWED_UPDATES: &str = "%5B%22message%22%2C%22callback_query%22%5D";
-        let mut long_poll_timeout = self.config.telegram_long_poll_timeout_seconds;
-        if crate::alexa::is_configured(&self.config) {
-            let until_due = self
-                .alexa_next_at
-                .saturating_duration_since(Instant::now())
-                .as_secs();
-            long_poll_timeout = long_poll_timeout.min(until_due.clamp(1, u32::MAX as u64) as u32);
-        }
+        let long_poll_timeout = self.config.telegram_long_poll_timeout_seconds;
         let url = format!(
             "{}?timeout={}&offset={}&limit={}&allowed_updates={ALLOWED_UPDATES}",
             self.api.api_url("getUpdates"),
@@ -1248,63 +1237,6 @@ impl Client {
         Ok(())
     }
 
-    fn poll_alexa_if_due(&mut self) {
-        let now = Instant::now();
-        if now < self.alexa_next_at {
-            return;
-        }
-        self.alexa_next_at = now + crate::alexa::POLL_INTERVAL;
-        self.poll_alexa_once();
-    }
-
-    fn poll_alexa_once(&mut self) {
-        if !crate::alexa::is_configured(&self.config) {
-            return;
-        }
-        match crate::alexa::fetch_pending(&self.config, &self.api.https) {
-            Ok(Some(pending)) => {
-                if !alexa_command::should_execute(self.alexa_last, pending) {
-                    return;
-                }
-                self.alexa_last = Some(pending);
-                self.execute_alexa(pending);
-            }
-            Ok(None) => {}
-            Err(e) => println!("alexa poll error: {e}"),
-        }
-    }
-
-    fn execute_alexa(&mut self, pending: alexa_command::PendingCommand) {
-        if self.operation_lock.is_locked() {
-            println!("alexa: locked, skipping");
-            return;
-        }
-        match pending.command {
-            alexa_command::AlexaCommand::Wake => {
-                self.perform_wake();
-            }
-            alexa_command::AlexaCommand::Shutdown => {
-                let _ = self.run_power_action(PowerAction::Shutdown);
-            }
-            alexa_command::AlexaCommand::Reboot => {
-                let _ = self.run_power_action(PowerAction::Reboot);
-            }
-        }
-    }
-
-    fn wait_with_alexa(&mut self, duration: Duration) {
-        let start = Instant::now();
-        while let Some(remaining) = duration.checked_sub(start.elapsed()) {
-            if Instant::now() >= self.alexa_next_at {
-                self.poll_alexa_if_due();
-                continue;
-            }
-            let until_due = self.alexa_next_at.saturating_duration_since(Instant::now());
-            std::thread::sleep(remaining.min(until_due));
-        }
-        self.poll_alexa_if_due();
-    }
-
     /// 専用スレッドでlong pollingを継続する。
     pub fn run(mut self, state: Arc<Mutex<State>>) {
         if let Err(e) = ensure_root_ca() {
@@ -1316,12 +1248,6 @@ impl Client {
         // NTP同期を短時間だけ待つ。未同期でもpollingは開始し、電源操作の送信側で拒否する。
         net::wait_for_time_sync(net::NTP_SYNC_WAIT);
 
-        if crate::alexa::is_configured(&self.config)
-            && crate::alexa::take_url(&self.config.alexa_worker_url).is_none()
-        {
-            println!("alexa: worker URL is not a valid https URL; polling disabled");
-        }
-
         let mut backoff = BACKOFF_MIN;
         *lock_state(&state) = State::Polling;
 
@@ -1330,12 +1256,12 @@ impl Client {
                 Ok(()) => {
                     backoff = BACKOFF_MIN;
                     *lock_state(&state) = State::Polling;
-                    self.wait_with_alexa(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => {
                     println!("telegram poll error: {e}");
                     *lock_state(&state) = State::Error;
-                    self.wait_with_alexa(backoff);
+                    std::thread::sleep(backoff);
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
             }
