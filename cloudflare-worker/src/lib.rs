@@ -853,6 +853,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_leaf_pem_reads_first_certificate_block() {
+        let params =
+            rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]).unwrap();
+        let pem = params
+            .self_signed(&RsaTestSigner::generate())
+            .unwrap()
+            .pem();
+        assert!(parse_leaf_pem(&pem).is_some());
+        assert_eq!(parse_leaf_pem("not pem"), None);
+        assert_eq!(parse_leaf_pem(""), None);
+        assert_eq!(parse_leaf_pem(&pem.replace("CERTIFICATE", "FOO")), None);
+    }
+
+    #[test]
     fn decode_alexa_signature_accepts_standard_base64() {
         let raw = b"test-signature-bytes";
         let encoded = base64::prelude::BASE64_STANDARD.encode(raw);
@@ -944,6 +958,8 @@ mod tests {
         assert_eq!(leaf_cert_rsa_public_key(b"bogus", TIMESTAMP), None);
         let bare = rsa_test_cert(Vec::new());
         assert_eq!(leaf_cert_rsa_public_key(&bare, TIMESTAMP), None);
+        let other = rsa_test_cert(vec!["other.example.com".to_string()]);
+        assert_eq!(leaf_cert_rsa_public_key(&other, TIMESTAMP), None);
     }
 
     #[test]
