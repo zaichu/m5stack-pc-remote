@@ -170,12 +170,11 @@ M5Stack の WebSocket 受け取り(#315)はこの仕様に従います。
   生存確認は 30 秒間隔の protocol ping で、切れたらすぐ検知してつなぎ直しに
   入ります。切れても Telegram 処理と画面更新は止めません。
   WebSocket は HttpsLock を使わず独立して張りっぱなしにします。
-  TLS の領域は PSRAM に置くため
-  (`sdkconfig.defaults` の `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC`)、
-  Telegram との同時接続を賄います。
-  自動再接続は有効のままにし、つなぎ直しの間隔は Rust 側の倍々で決めます。定常の 2 本同時張りは
-  `CONFIG_MBEDTLS_DYNAMIC_BUFFER` で賄う想定のため、実機で Telegram との
-  同時動作を確かめてから使います。
+  TLS の領域は PSRAM 配置と動的バッファで賄う想定のため
+  (`sdkconfig.defaults` の `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC` と
+  `CONFIG_MBEDTLS_DYNAMIC_BUFFER`)、実機で Telegram との
+  同時動作を確かめてから使います。つなぎ直しの間隔は Rust 側の倍々で決めます。
+  切断の後片付けは破棄関数で直接行い、正常終了後の破棄でも異常終了しません。
   届いた `{"command","created_at"}` は `(command, created_at)` が前回と同じなら二重実行しません。
 
 Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本):

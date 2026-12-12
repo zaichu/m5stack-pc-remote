@@ -54,8 +54,10 @@ pub type PowerLock = Arc<Mutex<()>>;
 ///
 /// Telegramの2本(long pollと通知・応答)はmbedTLSの領域を共有するため直列化する。
 /// TLSの領域はPSRAMに置く(`sdkconfig.defaults` の `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC`)。
-/// 内蔵RAMだけの構成では同時に1本しか張れず、long poll保持中に2本目を開くと
-/// `ESP_ERR_HTTP_CONNECT` で失敗し、**通知が黙って消える**(ログにも残らない)。
+/// それでもAlexaのWebSocketと合わせた総数を抑えるため、Telegram側の2本は
+/// 直列化したままにする。内蔵RAMだけの構成では同時に1本しか張れず、
+/// long poll保持中に2本目を開くと `ESP_ERR_HTTP_CONNECT` で失敗し、
+/// **通知が黙って消える**(ログにも残らない)。
 /// pollingスレッドと通知スレッドで共有して直列化する。
 ///
 /// トレードオフ: long poll中(最大 `long_poll_timeout+10` 秒)は通知がそのぶん遅れる。

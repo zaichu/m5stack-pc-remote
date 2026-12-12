@@ -89,7 +89,7 @@ fn connect_and_serve(
     .ok_or("alexa ws url is not a valid https URL")?;
     let ws_config = EspWebSocketClientConfig {
         crt_bundle_attach: Some(esp_idf_sys::esp_crt_bundle_attach),
-        disable_auto_reconnect: false,
+        disable_auto_reconnect: true,
         disable_pingpong_discon: false,
         ping_interval_sec: Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS),
         pingpong_timeout_sec: Duration::from_secs(10),
@@ -147,15 +147,15 @@ fn connect_and_serve(
             );
         }
         Ok(WsEvent::Disconnected) => {
-            drop(client);
+            destroy_client(client);
             return Err("alexa ws disconnected before connect".into());
         }
         Err(_) => {
-            drop(client);
+            destroy_client(client);
             return Err("alexa ws connect timeout".into());
         }
     }
-    loop {
+    let result: Result<(), Box<dyn std::error::Error>> = loop {
         match rx.recv_timeout(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS + 30)) {
             Ok(WsEvent::Connected) => {
                 connected = true;
@@ -174,24 +174,38 @@ fn connect_and_serve(
             }
             Ok(WsEvent::Disconnected) => {
                 if connected {
-                    return Ok(());
+                    break Ok(());
                 }
-                return Err("alexa ws disconnected".into());
+                break Err("alexa ws disconnected".into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if !client.is_connected() {
                     if connected {
-                        return Ok(());
+                        break Ok(());
                     }
-                    return Err("alexa ws lost".into());
+                    break Err("alexa ws lost".into());
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if connected {
-                    return Ok(());
+                    break Ok(());
                 }
-                return Err("alexa ws channel closed".into());
+                break Err("alexa ws channel closed".into());
             }
+        }
+    };
+    destroy_client(client);
+    result
+}
+
+#[cfg(target_os = "espidf")]
+fn destroy_client(client: esp_idf_svc::ws::client::EspWebSocketClient<'static>) {
+    use esp_idf_svc::handle::RawHandle;
+    let handle = client.handle();
+    std::mem::forget(client);
+    unsafe {
+        if esp_idf_sys::esp_websocket_client_destroy(handle) != esp_idf_sys::ESP_OK {
+            println!("alexa ws destroy failed");
         }
     }
 }
