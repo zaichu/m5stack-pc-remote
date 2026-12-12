@@ -83,7 +83,7 @@ def parse_build_keys(
                 toml_key,
                 const_name,
                 alias_match.group(1) if alias_match else None,
-                ".default(" in builders,
+                ".default(" in builders or ".default_text(" in builders,
                 int_ty if kind == "int" else None,
                 range_match.group(1) if range_match else None,
             )

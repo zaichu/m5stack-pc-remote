@@ -239,6 +239,8 @@ pub struct Client {
     sleep_watch: SharedSleepWatch,
     /// 未許可アクセスの検知数と、直近でアラートを送った時刻。
     unauthorized_alerts: AlertThrottle,
+    alexa_last: Option<alexa_command::PendingCommand>,
+    alexa_next_at: Instant,
 }
 impl Client {
     #[allow(clippy::too_many_arguments)]
@@ -269,6 +271,8 @@ impl Client {
             sleep_watch,
             // 抑制ポリシー(閾値・間隔)はbridgeと共有する。
             unauthorized_alerts: AlertThrottle::default(),
+            alexa_last: None,
+            alexa_next_at: Instant::now(),
         }
     }
 
@@ -1229,6 +1233,69 @@ impl Client {
         Ok(())
     }
 
+    fn poll_alexa_if_due(&mut self) {
+        let now = Instant::now();
+        if now < self.alexa_next_at {
+            return;
+        }
+        self.alexa_next_at = now + crate::alexa::POLL_INTERVAL;
+        self.poll_alexa_once();
+    }
+
+    fn poll_alexa_once(&mut self) {
+        if !crate::alexa::is_configured(&self.config) {
+            return;
+        }
+        match crate::alexa::fetch_pending(&self.config, &self.api.https) {
+            Ok(Some(pending)) => {
+                if !alexa_command::should_execute(self.alexa_last, pending) {
+                    return;
+                }
+                self.alexa_last = Some(pending);
+                self.execute_alexa(pending);
+            }
+            Ok(None) => {}
+            Err(e) => println!("alexa poll error: {e}"),
+        }
+    }
+
+    fn execute_alexa(&mut self, pending: alexa_command::PendingCommand) {
+        if self.operation_lock.is_locked() {
+            println!("alexa: locked, skipping");
+            return;
+        }
+        match pending.command {
+            alexa_command::AlexaCommand::Wake => {
+                let _guard = lock_power(&self.power_lock);
+                let wol_port = self.settings.wol_port();
+                let wol_ok = match net::send_wake_on_lan(&self.config.pc_mac_address, wol_port) {
+                    Ok(()) => {
+                        println!("WOL sent");
+                        true
+                    }
+                    Err(e) => {
+                        println!("WOL failed: {e}");
+                        false
+                    }
+                };
+                drop(_guard);
+                if wol_ok {
+                    let online_now = net::check_pc_online(
+                        &self.settings.pc_status_addr(),
+                        net::STATUS_PROBE_TIMEOUT,
+                    );
+                    begin_wake_watch(&self.wake_watch, online_now);
+                }
+            }
+            alexa_command::AlexaCommand::Shutdown => {
+                let _ = self.run_power_action(PowerAction::Shutdown);
+            }
+            alexa_command::AlexaCommand::Reboot => {
+                let _ = self.run_power_action(PowerAction::Reboot);
+            }
+        }
+    }
+
     /// 専用スレッドでlong pollingを継続する。
     pub fn run(mut self, state: Arc<Mutex<State>>) {
         if let Err(e) = ensure_root_ca() {
@@ -1244,6 +1311,7 @@ impl Client {
         *lock_state(&state) = State::Polling;
 
         loop {
+            self.poll_alexa_if_due();
             match self.poll_once() {
                 Ok(()) => {
                     backoff = BACKOFF_MIN;

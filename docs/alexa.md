@@ -162,7 +162,9 @@ M5Stack の取り出し実装(#311)はこの仕様に従います。
   再利用は `unauthorized` です。命令が無い取り出しでも記録し、
   空応答の使い回しを塞ぎます。古い nonce は取り出しのついでに消します。
 - M5Stack の取り出し間隔は Workers 無料プラン(1日10万回)に十分収まる値にします。
-  30 秒間隔なら1日3千回弱です。Worker に届かない・応答が壊れているときは
+  30 秒間隔なら1日3千回弱です。firmware の `alexa_worker_url` に Worker の URL を入れ、
+  署名の鍵は `bridge_shared_secret` をそのまま使います。`alexa_worker_url` が空なら
+  取り出しは無効です。Worker に届かない・応答が壊れているときは
   何もせず次の回に再試行し、Telegram 処理と画面更新は止めません。
 
 Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本):

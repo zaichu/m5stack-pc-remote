@@ -30,6 +30,7 @@ pub struct AppConfig {
     pub timezone_offset_hours: i64,
     /// 画面の明るさ(0〜100、Issue #167)。DCDC3変換は `board::brightness_percent_to_dcdc3_mv`。
     pub brightness: u8,
+    pub alexa_worker_url: String,
 }
 
 impl AppConfig {
@@ -67,6 +68,7 @@ impl AppConfig {
             daily_report_hour: build_config::DAILY_REPORT_HOUR,
             timezone_offset_hours: build_config::TIMEZONE_OFFSET_HOURS,
             brightness: build_config::BRIGHTNESS,
+            alexa_worker_url: build_config::ALEXA_WORKER_URL.to_string(),
         }
     }
 
@@ -138,6 +140,7 @@ impl AppConfig {
         replace(nvs, &["report_hour"], &mut self.daily_report_hour);
         replace(nvs, &["tz_offset"], &mut self.timezone_offset_hours);
         replace(nvs, &["brightness"], &mut self.brightness);
+        replace(nvs, &["alexa_url"], &mut self.alexa_worker_url);
     }
 }
 
