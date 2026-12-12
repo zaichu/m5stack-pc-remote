@@ -1,3 +1,4 @@
+mod alexa;
 mod app_config;
 mod board;
 mod bridge_client;

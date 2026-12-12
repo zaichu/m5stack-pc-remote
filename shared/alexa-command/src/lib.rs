@@ -35,6 +35,8 @@ pub const PUT_PATH: &str = "/command";
 pub const TAKE_METHOD: &str = "GET";
 pub const TAKE_PATH: &str = "/command";
 pub const TAKE_ALLOWED_SKEW_SECS: i64 = 60;
+pub const TAKE_POLL_INTERVAL_SECS: u64 = 30;
+pub const TAKE_RESPONSE_MAX_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingCommand {
@@ -59,6 +61,29 @@ pub fn bearer_matches(provided: &str, expected: &str) -> bool {
         .zip(want.iter())
         .fold(0u8, |acc, (a, b)| acc | (a ^ b))
         == 0
+}
+
+pub fn parse_take_response(body: &[u8]) -> Option<PendingCommand> {
+    if body.len() > TAKE_RESPONSE_MAX_BYTES {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let command = match value.get("command") {
+        Some(serde_json::Value::String(s)) => AlexaCommand::parse(s)?,
+        _ => return None,
+    };
+    let created_at = match value.get("created_at") {
+        Some(serde_json::Value::Number(n)) => n.as_i64()?,
+        _ => return None,
+    };
+    Some(PendingCommand {
+        command,
+        created_at,
+    })
+}
+
+pub fn should_execute(last: Option<PendingCommand>, next: PendingCommand) -> bool {
+    Some(next) != last
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -189,5 +214,79 @@ mod tests {
             serde_json::from_str::<PendingCommand>(&raw).unwrap(),
             pending
         );
+    }
+
+    #[test]
+    fn parse_take_response_accepts_command_with_created_at() {
+        for command in AlexaCommand::ALL {
+            let raw = serde_json::json!({ "command": command.as_str(), "created_at": NOW });
+            let body = serde_json::to_vec(&raw).unwrap();
+            assert_eq!(
+                parse_take_response(&body),
+                Some(PendingCommand {
+                    command,
+                    created_at: NOW
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn parse_take_response_rejects_empty_and_broken() {
+        assert_eq!(parse_take_response(br#"{"command":null}"#), None);
+        assert_eq!(parse_take_response(b"{}"), None);
+        assert_eq!(parse_take_response(b"not json"), None);
+        assert_eq!(parse_take_response(b""), None);
+        assert_eq!(parse_take_response(br#"{"command":"wake"}"#), None);
+        assert_eq!(
+            parse_take_response(br#"{"command":"sleep","created_at":1700000000}"#),
+            None
+        );
+        assert_eq!(
+            parse_take_response(br#"{"command":"WAKE","created_at":1700000000}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_take_response_rejects_float_created_at() {
+        assert_eq!(
+            parse_take_response(br#"{"command":"reboot","created_at":1700000000.5}"#),
+            None
+        );
+        assert_eq!(
+            parse_take_response(br#"{"command":"wake","created_at":"1700000000"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_take_response_rejects_oversized() {
+        let big = vec![b'x'; TAKE_RESPONSE_MAX_BYTES + 1];
+        assert_eq!(parse_take_response(&big), None);
+    }
+
+    #[test]
+    fn should_execute_skips_same_command_and_created_at() {
+        let pending = PendingCommand {
+            command: AlexaCommand::Wake,
+            created_at: NOW,
+        };
+        assert!(should_execute(None, pending));
+        assert!(!should_execute(Some(pending), pending));
+        assert!(should_execute(
+            Some(PendingCommand {
+                command: AlexaCommand::Shutdown,
+                created_at: NOW
+            }),
+            pending
+        ));
+        assert!(should_execute(
+            Some(PendingCommand {
+                command: AlexaCommand::Wake,
+                created_at: NOW + 1
+            }),
+            pending
+        ));
     }
 }

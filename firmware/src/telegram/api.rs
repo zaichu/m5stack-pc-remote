@@ -27,12 +27,19 @@ impl Api {
     }
 
     pub(crate) fn http_client(&self) -> Result<HttpClient<EspHttpConnection>, Box<dyn Error>> {
+        self.http_client_with_timeout(Duration::from_secs(
+            u64::from(self.config.telegram_long_poll_timeout_seconds) + 10,
+        ))
+    }
+
+    pub(crate) fn http_client_with_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<HttpClient<EspHttpConnection>, Box<dyn Error>> {
         Ok(HttpClient::wrap(EspHttpConnection::new(
             &HttpConfiguration {
                 use_global_ca_store: true,
-                timeout: Some(Duration::from_secs(
-                    u64::from(self.config.telegram_long_poll_timeout_seconds) + 10,
-                )),
+                timeout: Some(timeout),
                 buffer_size: Some(RESPONSE_BUFFER),
                 ..Default::default()
             },

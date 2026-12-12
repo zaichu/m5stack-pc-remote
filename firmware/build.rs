@@ -64,10 +64,13 @@ const KEYS: &[Key] = &[
     Key::int("brightness", "BRIGHTNESS", IntTy::U8)
         .default(config_validation::BRIGHTNESS_MAX_PERCENT as i64)
         .range(0, config_validation::BRIGHTNESS_MAX_PERCENT as i64),
+    Key::text("alexa_worker_url", "ALEXA_WORKER_URL").default_text(""),
 ];
 
 enum Kind {
-    Text,
+    Text {
+        default: Option<&'static str>,
+    },
     Int {
         ty: IntTy,
         /// `Some` なら任意key。key が無いときはこの値を使う。
@@ -136,7 +139,7 @@ impl Key {
             key,
             alias: None,
             const_name,
-            kind: Kind::Text,
+            kind: Kind::Text { default: None },
         }
     }
 
@@ -173,7 +176,28 @@ impl Key {
                 default: Some(default),
                 range,
             },
-            Kind::Text => panic!("Key::default() は整数keyにのみ使えます"),
+            Kind::Text { .. } => panic!("Key::default() は整数keyにのみ使えます"),
+        };
+        Self {
+            key,
+            alias,
+            const_name,
+            kind,
+        }
+    }
+
+    const fn default_text(self, default: &'static str) -> Self {
+        let Self {
+            key,
+            alias,
+            const_name,
+            kind,
+        } = self;
+        let kind = match kind {
+            Kind::Text { .. } => Kind::Text {
+                default: Some(default),
+            },
+            Kind::Int { .. } => panic!("Key::default_text() は文字列keyにのみ使えます"),
         };
         Self {
             key,
@@ -198,7 +222,7 @@ impl Key {
                 default,
                 range: Some((min, max)),
             },
-            Kind::Text => panic!("Key::range() は整数keyにのみ使えます"),
+            Kind::Text { .. } => panic!("Key::range() は整数keyにのみ使えます"),
         };
         Self {
             key,
@@ -252,7 +276,7 @@ fn generate_config() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = String::new();
     for spec in KEYS {
         let (ty, literal) = match spec.kind {
-            Kind::Text => ("&str", text_literal(&table, spec)),
+            Kind::Text { default } => ("&str", text_literal(&table, spec, default)),
             Kind::Int { ty, default, range } => (
                 ty.rust_name(),
                 int_value(&table, spec, ty, default, range).to_string(),
@@ -293,10 +317,14 @@ fn require<'a>(table: &'a toml::Table, spec: &Key) -> &'a toml::Value {
 
 /// Rustソースへ埋め込む文字列リテラル。panicメッセージへ値そのものは出さない。
 /// secretが含まれ得るため。
-fn text_literal(table: &toml::Table, spec: &Key) -> String {
-    let value = require(table, spec)
-        .as_str()
-        .unwrap_or_else(|| panic!("config.toml: `{}` は文字列で指定してください", spec.key));
+fn text_literal(table: &toml::Table, spec: &Key, default: Option<&str>) -> String {
+    let value = match (lookup(table, spec), default) {
+        (None, Some(default)) => default.to_string(),
+        _ => require(table, spec)
+            .as_str()
+            .unwrap_or_else(|| panic!("config.toml: `{}` は文字列で指定してください", spec.key))
+            .to_string(),
+    };
     format!("{value:?}")
 }
 
