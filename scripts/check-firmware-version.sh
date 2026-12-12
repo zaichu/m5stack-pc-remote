@@ -12,20 +12,10 @@ else
   base="main"
 fi
 
-changed="$(git diff --name-only "$base..HEAD" -- || true)"
-
-touched=0
-while IFS= read -r f; do
-  [[ -z "$f" ]] && continue
-  case "$f" in
-    firmware/src/*|firmware/Cargo.toml|firmware/sdkconfig.defaults|firmware/build.rs)
-      touched=1
-      break
-      ;;
-  esac
-done <<< "$changed"
-
-if [[ "$touched" -eq 0 ]]; then
+# gitにパス指定で絞って差分の有無だけを見る。--name-onlyの出力を
+# 自前で照合するとcore.quotePathの既定(true)で非ASCII名が引用符付きに
+# なり、すり抜ける。
+if git diff --quiet "$base" HEAD -- firmware/src firmware/Cargo.toml firmware/sdkconfig.defaults firmware/build.rs; then
   echo "FIRMWARE-VERSION OK: firmwareに変更なし"
   exit 0
 fi
@@ -38,13 +28,63 @@ if [[ -z "${base_ver:-}" || -z "${cur_ver:-}" ]]; then
   exit 1
 fi
 
-if [[ "$base_ver" == "$cur_ver" ]]; then
-  echo "FIRMWARE-VERSION FAIL: firmwareを変更したのにversionが上がっていません(base=${base_ver} current=${cur_ver})" >&2
+is_semver() {
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]
+}
+
+# sort -VはSemVerの優先順位とずれる(-rc.1を通す等)ため自前で比較する。
+semver_gt() {
+  local LC_ALL=C
+  local a="${1%%+*}" b="${2%%+*}"
+  local a_pre="" b_pre=""
+  if [[ "$a" == *-* ]]; then a_pre="${a#*-}"; a="${a%%-*}"; fi
+  if [[ "$b" == *-* ]]; then b_pre="${b#*-}"; b="${b%%-*}"; fi
+  local IFS=.
+  local -a a_core b_core
+  read -ra a_core <<< "$a"
+  read -ra b_core <<< "$b"
+  local i av bv
+  for i in 0 1 2; do
+    av="${a_core[i]:-0}"
+    bv="${b_core[i]:-0}"
+    (( 10#$av > 10#$bv )) && return 0
+    (( 10#$av < 10#$bv )) && return 1
+  done
+  if [[ -z "$a_pre" && -z "$b_pre" ]]; then return 1; fi
+  if [[ -z "$a_pre" ]]; then return 0; fi
+  if [[ -z "$b_pre" ]]; then return 1; fi
+  local -a a_ids b_ids
+  read -ra a_ids <<< "$a_pre"
+  read -ra b_ids <<< "$b_pre"
+  local len="${#a_ids[@]}" k ai bi
+  (( "${#b_ids[@]}" > len )) && len="${#b_ids[@]}"
+  for (( k = 0; k < len; k++ )); do
+    ai="${a_ids[k]:-}"
+    bi="${b_ids[k]:-}"
+    if [[ -z "$ai" ]]; then return 1; fi
+    if [[ -z "$bi" ]]; then return 0; fi
+    if [[ "$ai" =~ ^[0-9]+$ && "$bi" =~ ^[0-9]+$ ]]; then
+      (( 10#$ai > 10#$bi )) && return 0
+      (( 10#$ai < 10#$bi )) && return 1
+    elif [[ "$ai" =~ ^[0-9]+$ ]]; then
+      return 1
+    elif [[ "$bi" =~ ^[0-9]+$ ]]; then
+      return 0
+    elif [[ "$ai" > "$bi" ]]; then
+      return 0
+    elif [[ "$ai" < "$bi" ]]; then
+      return 1
+    fi
+  done
+  return 1
+}
+
+if ! is_semver "$base_ver" || ! is_semver "$cur_ver"; then
+  echo "FIRMWARE-VERSION FAIL: SemVerとして読めません(base=${base_ver} current=${cur_ver})" >&2
   exit 1
 fi
 
-highest="$(printf '%s\n%s\n' "$base_ver" "$cur_ver" | LC_ALL=C sort -V | tail -n1)"
-if [[ "$highest" == "$cur_ver" ]]; then
+if semver_gt "$cur_ver" "$base_ver"; then
   echo "FIRMWARE-VERSION OK: ${base_ver} -> ${cur_ver}"
   exit 0
 fi
