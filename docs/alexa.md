@@ -4,7 +4,8 @@
 
 ```text
 Echo → アレクサのルーティン(自然な言い方) → カスタムスキル(自前のHTTPSエンドポイント)
-  → Cloudflare Worker(署名検証と命令の受け箱) ← M5Stack が外向きに取りに行く
+  → Cloudflare Worker(署名検証と Durable Object 経由の即時配送)
+  → M5Stack が WebSocket を外向きに張りっぱなしにして受け取る
   → 既存の WOL / m5stack-pc-bridge
 ```
 
@@ -141,10 +142,32 @@ M5Stack の取り出し実装(#311)はこの仕様に従います。
   `Authorization: Bearer <ALEXA_WORKER_SECRET>` が必須です。
   本文は `{"command":"wake" | "shutdown" | "reboot"}` のみです。
   成功は `{"ok":true}` を返します。
+  D1 へ保存した上で Durable Object へ best-effort で送ります。
+  つながっている M5Stack にはすぐ届き、つながっていなくても D1 に残るため
+  取り出しで拾えます。
 - `POST /alexa`: スキルのエンドポイントです。Alexa からの呼び出しだけを受けます。
   `Signature` と `SignatureCertChainUrl` の検証(下記)を必ず通します。
   検証に失敗したら理由を出さず `bad request` (400) を返します。
-  命令の確定時だけ D1 へ保存し、`{"ok":true}` 相当の Alexa 応答を返します。
+  命令の確定時だけ Durable Object の `POST /push` 経由で
+  つながっている M5Stack へ送り、あわせて D1 へ保存します。
+  M5Stack がつながっていないときは `PCリモコンにつながっていません` と答え、
+  D1 を含め命令は残しません。確認の流れ(シャットダウン・再起動の「はい」)は今のままです。
+- `GET /ws`: M5Stack の WebSocket 接続先です。
+  `?timestamp=<unix秒>&nonce=<文字列>&signature=<hex>` で認証します。
+  canonical 文字列は `GET` / `/ws` / timestamp / nonce / 空ボディの SHA-256 で、
+  `BRIDGE_SHARED_SECRET` で署名します。検証の中身は
+  `shared/pc-remote-signing` の流用です。timestamp の許容 skew は 60 秒で、
+  nonce の文字種と長さの規則は m5stack-pc-bridge と同じです。
+  認証済みの新しい接続が来たら古い接続を閉じます(1台だけ)。
+  接続後は Hibernation API で待機し、生存確認は
+  `setWebSocketAutoResponse` の `ping`→`pong` で応答します(Durable Object を起こしません)。
+  nonce の使い回しは Durable Object 側の記録で塞ぎます。
+- Durable Object: クラス `PushHub`、binding `PUSH_DO`、名前 `m5stack` の1つだけを使います。
+  無料プランで使える SQLite 版(`new_sqlite_classes`、migration `v1`)です。
+  Hibernation 中の待ち時間は課金・上限の対象になりません。
+- `GET /command`: M5Stack が命令を取り出す方式です。
+  `POST /alexa` はつながっていないときに D1 へ残さないため、
+  新しい M5Stack(#315)は取り出しを使いません。撤去までの間だけ残します。撤去は #315 で行います。
 - `GET /command`: M5Stack が命令を取り出します。
   ヘッダー `X-Timestamp` / `X-Nonce` / `X-Signature` で認証します。
   canonical 文字列は `GET` / `/command` / timestamp / nonce / 空ボディの SHA-256 で、
@@ -198,10 +221,11 @@ Development の個人利用に限定する判断です。
 
 ## 料金
 
-Worker と D1 は無料プランの範囲で使います。上限を超えたリクエストやクエリは
+Worker と D1 と Durable Objects は無料プランの範囲で使います。上限を超えたリクエストやクエリは
 失敗するだけで課金されません。根拠は [Cost Policy](cost.md) を参照してください。
-30 秒間隔の取り出しは1日あたり読み数千行・書き数千行で、
-D1 無料枠(読み500万行/日・書き10万行/日)に十分収まります。
+`POST /alexa` がつながっていないときに D1 へ残さないため、
+#314 のデプロイから #315 の firmware 更新までは Alexa 経路が使えません(短い移行期間の想定です)。
+`POST /command` の手動登録と `GET /command` の取り出しは #315 の撤去まで残ります。
 
 ## トラブルシュート
 
@@ -209,6 +233,8 @@ D1 無料枠(読み500万行/日・書き10万行/日)に十分収まります�
 | --- | --- |
 | `POST /command` が 401 | `ALEXA_WORKER_SECRET` が wrangler 側と手元の環境変数で一致しているか |
 | `GET /command` が 401 | M5Stack の時計(NTP)、nonce の使い回し、署名対象の path と空ボディ |
+| `GET /ws` が 401 | 時計(NTP)、nonce の使い回し、署名対象が `GET` / `/ws` / 空ボディか。クエリ名は `timestamp` / `nonce` / `signature` |
+| アレクサが「PCリモコンにつながっていません」と答える | M5Stack の WebSocket が切れている。直してからもう一度話しかけ、命令は残らないため再送が必要 |
 | いつも `{"command":null}` | 置いた命令が 60 秒以内か、D1 マイグレーションの適用済みか |
 | スキルが黙る・400が多い | エンドポイント URL の `/alexa`、対話モデルの Build 済みか、スキル ID の登録、証明書 URL の到達性 |
 | ルーティンが反応しない | 呼び出し名と対話モデルの Build 済みか、カスタム動作の文 |
