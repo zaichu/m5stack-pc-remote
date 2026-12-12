@@ -8,7 +8,7 @@ database_name = "m5stack-alexa-commands"
 database_id = "replace-with-d1-database-id"
 migrations_dir = "migrations"
 
-[[durable_objects]]
+[[durable_objects.bindings]]
 name = "PUSH_DO"
 class_name = "PushHub"
 

@@ -9,7 +9,6 @@ pub const DB_BINDING: &str = "COMMANDS_DB";
 pub const DO_BINDING: &str = "PUSH_DO";
 pub const ALEXA_PATH: &str = "/alexa";
 pub const PUSH_PATH: &str = "/push";
-pub const PUSH_STATUS_PATH: &str = "/status";
 pub const NOT_CONNECTED_TEXT: &str = "PCリモコンにつながっていません。";
 pub const MAX_BODY_BYTES: usize = 256;
 pub const MAX_ALEXA_BODY_BYTES: usize = 8192;
@@ -86,8 +85,21 @@ pub fn push_message(command: AlexaCommand, created_at: i64) -> String {
     serde_json::json!({ "command": command.as_str(), "created_at": created_at }).to_string()
 }
 
-pub const fn should_close_old(has_old: bool, authenticated: bool) -> bool {
-    has_old && authenticated
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WsUpgrade {
+    Reject,
+    AcceptFresh,
+    AcceptReplace,
+}
+
+pub const fn decide_ws_upgrade(authenticated: bool, has_old: bool) -> WsUpgrade {
+    if !authenticated {
+        WsUpgrade::Reject
+    } else if has_old {
+        WsUpgrade::AcceptReplace
+    } else {
+        WsUpgrade::AcceptFresh
+    }
 }
 
 pub const fn ws_auto_response() -> (&'static str, &'static str) {
@@ -103,15 +115,15 @@ pub fn not_connected_speech() -> AlexaSpeech {
     }
 }
 
-pub fn resolve_push_delivery(
+pub fn decide_push_reply(
     planned: Option<AlexaCommand>,
     delivered: bool,
     speech: AlexaSpeech,
-) -> (bool, AlexaSpeech) {
+) -> AlexaSpeech {
     match (planned, delivered) {
-        (None, _) => (false, speech),
-        (Some(_), true) => (true, speech),
-        (Some(_), false) => (false, not_connected_speech()),
+        (None, _) => speech,
+        (Some(_), true) => speech,
+        (Some(_), false) => not_connected_speech(),
     }
 }
 
@@ -483,10 +495,8 @@ mod entry {
 
     impl DurableObject for PushHub {
         fn new(state: State, env: Env) -> Self {
-            if let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new(
-                alexa_command::WS_PING_TEXT,
-                alexa_command::WS_PONG_TEXT,
-            ) {
+            let (ping, pong) = ws_auto_response();
+            if let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new(ping, pong) {
                 state.set_websocket_auto_response(&pair);
             }
             Self { state, env }
@@ -497,7 +507,6 @@ mod entry {
             match (req.method(), path.as_str()) {
                 (Method::Get, WS_PATH) => self.handle_ws(&req).await,
                 (Method::Post, PUSH_PATH) => self.handle_push(&mut req).await,
-                (Method::Get, PUSH_STATUS_PATH) => self.handle_status(),
                 _ => Response::error("not found", 404),
             }
         }
@@ -544,8 +553,16 @@ mod entry {
                 None => return Response::error("unauthorized", 401),
             };
             let secret = self.env.secret(BRIDGE_SECRET_BINDING)?.to_string();
-            if !is_ws_auth_valid(secret.as_bytes(), timestamp, &nonce, &signature, now_unix()) {
-                return Response::error("unauthorized", 401);
+            let authenticated =
+                is_ws_auth_valid(secret.as_bytes(), timestamp, &nonce, &signature, now_unix());
+            match decide_ws_upgrade(authenticated, !self.state.get_websockets().is_empty()) {
+                WsUpgrade::Reject => return Response::error("unauthorized", 401),
+                WsUpgrade::AcceptFresh => {}
+                WsUpgrade::AcceptReplace => {
+                    for ws in self.state.get_websockets() {
+                        let _ = ws.close(Some(1000u16), Some("replaced"));
+                    }
+                }
             }
             let key = format!("nonce:{nonce}");
             let seen: Option<i64> = self.state.storage().get(&key).await?;
@@ -553,12 +570,6 @@ mod entry {
                 return Response::error("unauthorized", 401);
             }
             self.state.storage().put(&key, now_unix()).await?;
-            let old = self.state.get_websockets();
-            if should_close_old(!old.is_empty(), true) {
-                for ws in old {
-                    let _ = ws.close(Some(1000u16), Some("replaced"));
-                }
-            }
             let pair = WebSocketPair::new()?;
             self.state.accept_web_socket(&pair.server);
             Response::from_websocket(pair.client)
@@ -587,11 +598,6 @@ mod entry {
                 }
             }
             Response::from_json(&serde_json::json!({ "delivered": count > 0, "count": count }))
-        }
-
-        fn handle_status(&self) -> Result<Response> {
-            let count = self.state.get_websockets().len();
-            Response::from_json(&serde_json::json!({ "connected": count > 0, "count": count }))
         }
     }
 
@@ -785,16 +791,7 @@ mod entry {
             None => false,
             Some(command) => forward_to_push(&env, command, now).await.unwrap_or(false),
         };
-        let (store_d1, speech) = resolve_push_delivery(planned, delivered, speech);
-        if store_d1 {
-            if let Some(command) = planned {
-                env.d1(DB_BINDING)?
-                    .prepare(SQL_UPSERT_PENDING)
-                    .bind(&[JsValue::from(command.as_str()), JsValue::from(d1_int(now))])?
-                    .run()
-                    .await?;
-            }
-        }
+        let speech = decide_push_reply(planned, delivered, speech);
         let json: serde_json::Value =
             serde_json::from_str(&alexa_response_json(&speech)).unwrap_or_default();
         Response::from_json(&json)
@@ -1324,11 +1321,11 @@ mod tests {
     }
 
     #[test]
-    fn old_connection_is_replaced_only_when_authenticated() {
-        assert!(should_close_old(true, true));
-        assert!(!should_close_old(true, false));
-        assert!(!should_close_old(false, true));
-        assert!(!should_close_old(false, false));
+    fn ws_upgrade_rejects_before_touching_old_connections() {
+        assert_eq!(decide_ws_upgrade(false, false), WsUpgrade::Reject);
+        assert_eq!(decide_ws_upgrade(false, true), WsUpgrade::Reject);
+        assert_eq!(decide_ws_upgrade(true, false), WsUpgrade::AcceptFresh);
+        assert_eq!(decide_ws_upgrade(true, true), WsUpgrade::AcceptReplace);
     }
 
     #[test]
@@ -1342,29 +1339,27 @@ mod tests {
     }
 
     #[test]
-    fn push_delivery_decides_store_and_reply() {
+    fn push_reply_keeps_success_or_reports_not_connected() {
         let (_, prompt) = plan_alexa("IntentRequest", Some("ShutdownIntent"), None);
-        let (store, speech) = resolve_push_delivery(None, false, prompt.clone());
-        assert!(!store);
-        assert_eq!(speech.text, prompt.text);
+        assert_eq!(
+            decide_push_reply(None, false, prompt.clone()).text,
+            prompt.text
+        );
 
         let (_, success) = plan_alexa("IntentRequest", Some("WakeIntent"), None);
-        let (store, speech) =
-            resolve_push_delivery(Some(AlexaCommand::Wake), true, success.clone());
-        assert!(store);
-        assert_eq!(speech.text, success.text);
+        assert_eq!(
+            decide_push_reply(Some(AlexaCommand::Wake), true, success.clone()).text,
+            success.text
+        );
 
-        let (store, speech) =
-            resolve_push_delivery(Some(AlexaCommand::Wake), false, success.clone());
-        assert!(!store);
+        let speech = decide_push_reply(Some(AlexaCommand::Wake), false, success.clone());
         assert_eq!(speech.text, NOT_CONNECTED_TEXT);
         assert!(speech.end_session);
 
         let (_, confirm) = plan_alexa("IntentRequest", Some("AMAZON.YesIntent"), Some("shutdown"));
-        let (store, speech) =
-            resolve_push_delivery(Some(AlexaCommand::Shutdown), false, confirm.clone());
-        assert!(!store);
+        let speech = decide_push_reply(Some(AlexaCommand::Shutdown), false, confirm.clone());
         assert_eq!(speech.text, NOT_CONNECTED_TEXT);
+        assert!(speech.end_session);
     }
 
     #[test]

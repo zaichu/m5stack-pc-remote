@@ -149,9 +149,9 @@ M5Stack の取り出し実装(#311)はこの仕様に従います。
   `Signature` と `SignatureCertChainUrl` の検証(下記)を必ず通します。
   検証に失敗したら理由を出さず `bad request` (400) を返します。
   命令の確定時だけ Durable Object の `POST /push` 経由で
-  つながっている M5Stack へ送り、あわせて D1 へ保存します。
+  つながっている M5Stack へ送ります。D1 への保存はしません。
   M5Stack がつながっていないときは `PCリモコンにつながっていません` と答え、
-  D1 を含め命令は残しません。確認の流れ(シャットダウン・再起動の「はい」)は今のままです。
+  命令は残しません。確認の流れ(シャットダウン・再起動の「はい」)は今のままです。
 - `GET /ws`: M5Stack の WebSocket 接続先です。
   `?timestamp=<unix秒>&nonce=<文字列>&signature=<hex>` で認証します。
   canonical 文字列は `GET` / `/ws` / timestamp / nonce / 空ボディの SHA-256 で、
@@ -165,10 +165,9 @@ M5Stack の取り出し実装(#311)はこの仕様に従います。
 - Durable Object: クラス `PushHub`、binding `PUSH_DO`、名前 `m5stack` の1つだけを使います。
   無料プランで使える SQLite 版(`new_sqlite_classes`、migration `v1`)です。
   Hibernation 中の待ち時間は課金・上限の対象になりません。
-- `GET /command`: M5Stack が命令を取り出す方式です。
-  `POST /alexa` はつながっていないときに D1 へ残さないため、
-  新しい M5Stack(#315)は取り出しを使いません。撤去までの間だけ残します。撤去は #315 で行います。
-- `GET /command`: M5Stack が命令を取り出します。
+- `GET /command`: M5Stack が命令を取り出す方式です。撤去までの間だけ残します。撤去は #315 で行います。
+  新しい M5Stack(#315)は取り出しを使わないため、
+  `POST /alexa` は D1 へ残しません。
   ヘッダー `X-Timestamp` / `X-Nonce` / `X-Signature` で認証します。
   canonical 文字列は `GET` / `/command` / timestamp / nonce / 空ボディの SHA-256 で、
   `BRIDGE_SHARED_SECRET` で署名します。検証の中身は
@@ -222,8 +221,21 @@ Development の個人利用に限定する判断です。
 ## 料金
 
 Worker と D1 と Durable Objects は無料プランの範囲で使います。上限を超えたリクエストやクエリは
-失敗するだけで課金されません。根拠は [Cost Policy](cost.md) を参照してください。
-`POST /alexa` がつながっていないときに D1 へ残さないため、
+失敗するだけで課金されません。Durable Objects 無料枠は1日あたり
+リクエスト10万回・実行時間 13,000 GB-s、SQLite の行読み500万行・行書き10万行、保存 5GB です。
+リクエストには HTTP・WebSocket メッセージ・alarm が含まれますが、
+外向きの WebSocket メッセージと WebSocket の protocol ping は数えず、
+入ってくる WebSocket メッセージは 20 件で課金計算上の 1 リクエストになり、
+`setWebSocketAutoResponse` の応答は壁時計も進めず課金しません。
+1日の想定量は次の通りです。M5Stack 1台が `GET /ws` で1本の WebSocket を張り、
+切れたらつなぎ直します(1日数回程度)。生存確認は 30 秒間隔の `ping`→`pong` で
+1日2880回になりますが、`setWebSocketAutoResponse` が応答するため
+Durable Object を起こさず、壁時計もリクエスト数も消費しません。
+命令は個人利用で1日数回のため、Durable Object への HTTP(`POST /push`)と
+外向きメッセージは1日100回未満、実行時間は処理の瞬間だけで Hibernation 中は進みません。
+nonce の記録は接続ごとに数行で、保存 5GB に届きません。
+いずれも無料枠に十分収まります。詳しい根拠は [Cost Policy](cost.md) を参照してください。
+`POST /alexa` が D1 へ残さないため、
 #314 のデプロイから #315 の firmware 更新までは Alexa 経路が使えません(短い移行期間の想定です)。
 `POST /command` の手動登録と `GET /command` の取り出しは #315 の撤去まで残ります。
 
