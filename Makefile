@@ -1,4 +1,4 @@
-.PHONY: install install-hooks fmt fmt-check clippy test pytest-scripts print-shared-crates print-workspaces crate-list-check agent-windows-build agent-check \
+.PHONY: install install-hooks fmt fmt-check clippy test pytest-scripts print-shared-crates print-workspaces crate-list-check firmware-version-check agent-windows-build agent-check \
 	firmware-build firmware-rust-src-fix firmware-nvs-image firmware-package ota-readiness-check \
 	config-key-check agent-roles-check docs-consistency-check pr-issue-link-check secret-path-check secret-scan shell-syntax-check diff-check check git-pre-commit git-pre-push
 
@@ -116,6 +116,9 @@ agent-roles-check:
 docs-consistency-check:
 	bash ./scripts/check-docs-consistency.sh
 
+firmware-version-check:
+	bash ./scripts/check-firmware-version.sh
+
 pr-issue-link-check:
 	bash ./scripts/check-pr-issue-link.sh
 
@@ -142,7 +145,7 @@ shell-syntax-check:
 		echo "WARNING: shellcheck not found; skipping lint (bash -n only)."; \
 	fi
 
-check: diff-check secret-path-check secret-scan config-key-check crate-list-check agent-roles-check docs-consistency-check shell-syntax-check agent-check pytest-scripts firmware-build
+check: diff-check secret-path-check secret-scan config-key-check crate-list-check agent-roles-check docs-consistency-check firmware-version-check shell-syntax-check agent-check pytest-scripts firmware-build
 
 git-pre-commit: fmt-check secret-path-check diff-check
 
