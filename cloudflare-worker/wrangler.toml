@@ -8,5 +8,13 @@ database_name = "m5stack-alexa-commands"
 database_id = "replace-with-d1-database-id"
 migrations_dir = "migrations"
 
+[[durable_objects.bindings]]
+name = "PUSH_DO"
+class_name = "PushHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PushHub"]
+
 [build]
 command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
