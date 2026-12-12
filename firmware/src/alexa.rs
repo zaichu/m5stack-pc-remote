@@ -4,9 +4,7 @@ use std::time::Duration;
 use crate::app_config::AppConfig;
 use crate::bridge_client;
 use crate::settings::RuntimeSettings;
-use crate::telegram::{
-    HttpsLock, OperationLock, PowerLock, SharedWakeWatch, begin_wake_watch, lock_https, lock_power,
-};
+use crate::telegram::{OperationLock, PowerLock, SharedWakeWatch, begin_wake_watch, lock_power};
 
 pub fn is_configured(config: &AppConfig) -> bool {
     !config.alexa_worker_url.trim().is_empty()
@@ -23,7 +21,6 @@ pub fn run(
     power_lock: PowerLock,
     operation_lock: OperationLock,
     wake_watch: SharedWakeWatch,
-    https_lock: HttpsLock,
 ) {
     let mut delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
     loop {
@@ -37,7 +34,6 @@ pub fn run(
             &power_lock,
             &operation_lock,
             &wake_watch,
-            &https_lock,
         ) {
             Ok(()) => {
                 delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
@@ -70,7 +66,6 @@ fn connect_and_serve(
     power_lock: &PowerLock,
     operation_lock: &OperationLock,
     wake_watch: &SharedWakeWatch,
-    https_lock: &HttpsLock,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use esp_idf_svc::ws::client::{EspWebSocketClient, EspWebSocketClientConfig};
     use std::sync::mpsc;
@@ -107,7 +102,6 @@ fn connect_and_serve(
         ..Default::default()
     };
     let (tx, rx) = mpsc::channel::<WsEvent>();
-    let guard = lock_https(https_lock);
     let client = EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(3), {
         let tx = tx.clone();
         move |event| match event {
@@ -136,12 +130,10 @@ fn connect_and_serve(
     let mut last: Option<alexa_command::PendingCommand> = None;
     match first {
         Ok(WsEvent::Connected) => {
-            drop(guard);
             connected = true;
             println!("alexa ws connected");
         }
         Ok(WsEvent::Message(bytes)) => {
-            drop(guard);
             connected = true;
             println!("alexa ws connected");
             handle_message(
@@ -156,12 +148,10 @@ fn connect_and_serve(
         }
         Ok(WsEvent::Disconnected) => {
             drop(client);
-            drop(guard);
             return Err("alexa ws disconnected before connect".into());
         }
         Err(_) => {
             drop(client);
-            drop(guard);
             return Err("alexa ws connect timeout".into());
         }
     }

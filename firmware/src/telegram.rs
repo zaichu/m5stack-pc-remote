@@ -52,9 +52,11 @@ pub type PowerLock = Arc<Mutex<()>>;
 
 /// Telegram HTTPS接続の直列化ロック(Issue #127)。
 ///
-/// ESP32のmbedTLSヒープでは実質同時に1本のTLS接続しか張れない。long poll保持中に
-/// 2本目を開くと `ESP_ERR_HTTP_CONNECT` で失敗し、**通知が黙って消える**
-/// (ログにも残らない)。pollingスレッドと通知スレッドで共有して直列化する。
+/// Telegramの2本(long pollと通知・応答)はmbedTLSの領域を共有するため直列化する。
+/// TLSの領域はPSRAMに置く(`sdkconfig.defaults` の `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC`)。
+/// 内蔵RAMだけの構成では同時に1本しか張れず、long poll保持中に2本目を開くと
+/// `ESP_ERR_HTTP_CONNECT` で失敗し、**通知が黙って消える**(ログにも残らない)。
+/// pollingスレッドと通知スレッドで共有して直列化する。
 ///
 /// トレードオフ: long poll中(最大 `long_poll_timeout+10` 秒)は通知がそのぶん遅れる。
 /// 「遅れて届く」は許容し「黙って消える」は許さない、という選択。
