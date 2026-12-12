@@ -140,3 +140,27 @@ def test_prerelease_to_release_passes(tmp_path):
     proc = _run(root)
     assert proc.returncode == 0, proc.stderr
     assert "FIRMWARE-VERSION OK" in proc.stdout
+
+
+def test_huge_prerelease_is_not_greater(tmp_path):
+    root = _init_repo(tmp_path / "huge-pre", version="0.19.0-9223372036854775808")
+    _git(root, "checkout", "-b", "feature")
+    (root / "firmware" / "src" / "main.rs").write_text("fn main() { }\n", encoding="utf-8")
+    _set_version(root, "0.19.0-1")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "smaller prerelease")
+    proc = _run(root)
+    assert proc.returncode != 0
+    assert "FIRMWARE-VERSION FAIL" in proc.stderr
+
+
+def test_huge_core_bump_passes(tmp_path):
+    root = _init_repo(tmp_path / "huge-core", version="0.19.0")
+    _git(root, "checkout", "-b", "feature")
+    (root / "firmware" / "src" / "main.rs").write_text("fn main() { }\n", encoding="utf-8")
+    _set_version(root, "9223372036854775808.0.0")
+    _git(root, "add", ".")
+    _git(root, "commit", "-m", "huge bump")
+    proc = _run(root)
+    assert proc.returncode == 0, proc.stderr
+    assert "FIRMWARE-VERSION OK" in proc.stdout

@@ -32,6 +32,19 @@ is_semver() {
   [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]
 }
 
+# Bashの整数は64bitのため大きな識別子で折り返す。整数へ変換せず、
+# 桁数→辞書順で数値を比べる。
+num_gt() {
+  local LC_ALL=C
+  local a="$1" b="$2"
+  while [[ "$a" == 0?* ]]; do a="${a#0}"; done
+  while [[ "$b" == 0?* ]]; do b="${b#0}"; done
+  if (( ${#a} > ${#b} )); then return 0; fi
+  if (( ${#a} < ${#b} )); then return 1; fi
+  if [[ "$a" > "$b" ]]; then return 0; fi
+  return 1
+}
+
 # sort -VはSemVerの優先順位とずれる(-rc.1を通す等)ため自前で比較する。
 semver_gt() {
   local LC_ALL=C
@@ -47,8 +60,8 @@ semver_gt() {
   for i in 0 1 2; do
     av="${a_core[i]:-0}"
     bv="${b_core[i]:-0}"
-    (( 10#$av > 10#$bv )) && return 0
-    (( 10#$av < 10#$bv )) && return 1
+    if num_gt "$av" "$bv"; then return 0; fi
+    if num_gt "$bv" "$av"; then return 1; fi
   done
   if [[ -z "$a_pre" && -z "$b_pre" ]]; then return 1; fi
   if [[ -z "$a_pre" ]]; then return 0; fi
@@ -64,8 +77,8 @@ semver_gt() {
     if [[ -z "$ai" ]]; then return 1; fi
     if [[ -z "$bi" ]]; then return 0; fi
     if [[ "$ai" =~ ^[0-9]+$ && "$bi" =~ ^[0-9]+$ ]]; then
-      (( 10#$ai > 10#$bi )) && return 0
-      (( 10#$ai < 10#$bi )) && return 1
+      if num_gt "$ai" "$bi"; then return 0; fi
+      if num_gt "$bi" "$ai"; then return 1; fi
     elif [[ "$ai" =~ ^[0-9]+$ ]]; then
       return 1
     elif [[ "$bi" =~ ^[0-9]+$ ]]; then
