@@ -33,6 +33,7 @@ AWS Lambda の自前ホスティングは支払い方法の登録が必要にな
 | --- | --- | --- |
 | `ALEXA_WORKER_SECRET` | `wrangler secret` | 手動の命令登録 (`POST /command`) の Bearer 認証 |
 | `BRIDGE_SHARED_SECRET` | `wrangler secret` と `m5stack-pc-bridge` / firmware の設定 | M5Stack→Worker の HMAC 認証。既存の `shared_secret` / `bridge_shared_secret` と同じ値 |
+| `ALEXA_SKILL_ID` | `wrangler secret` | Alexa→Worker の呼び出し先確認(`amzn1.ask.skill.` で始まる ID)。開発者コンソールのスキル一覧で確認します |
 
 どちらもランダムな長い値にします。リポジトリ・テスト・docs に実値を書きません。
 `BRIDGE_SHARED_SECRET` を Telegram やスキルに渡しません。値を変えたら置き場所のすべてを更新します。
@@ -53,6 +54,7 @@ wrangler d1 create m5stack-alexa-commands
 ```bash
 wrangler secret put ALEXA_WORKER_SECRET
 wrangler secret put BRIDGE_SHARED_SECRET
+wrangler secret put ALEXA_SKILL_ID
 ```
 
 テーブルを作ってデプロイします。
@@ -91,7 +93,10 @@ Alexa 開発者コンソールで作ります。エンドポイントは手順 A
 2. Skill name は `PCリモコン`、言語は Japanese (JP)、種類は Custom、
    ホスティングは自前(Provision your own / self-hosted)を選びます。
    Alexa-hosted は 2026-12-08 に新規作成が終了したため選べません。
-3. エンドポイントに手順 A の Worker URL + `/alexa` を入れます。
+3. 作成後にスキル ID(`amzn1.ask.skill.` で始まる値)を控え、
+   `wrangler secret put ALEXA_SKILL_ID` で Worker へ登録します。
+   Worker はリクエスト内の application ID と照合し、違うスキルの呼び出しを捨てます。
+4. エンドポイントに手順 A の Worker URL + `/alexa` を入れます。
    例: `https://m5stack-alexa-commands.<subdomain>.workers.dev/alexa`
 4. 対話モデル(JSON Editor)に `alexa-skill/interactionModels/custom/ja-JP.json`
    の中身を貼り、Save して Build Model します。
@@ -161,10 +166,27 @@ M5Stack の取り出し実装(#311)はこの仕様に従います。
 Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本):
 
 1. `SignatureCertChainUrl` が `https://s3.amazonaws.com/echo.api/` 配下であること。
-2. 証明書の有効期間内であること。DNS の SAN があること。鍵が RSA であること。
-3. 本文の RSA-SHA1 署名が証明書の公開鍵で検証できること。
-4. 本文の `request.timestamp` が現在時刻の前後 150 秒以内であること。
-5. 証明書は URL 単位で D1 に 24 時間キャッシュします。
+2. 証明書の有効期間内であること。SAN に `echo-api.amazon.com` が含まれること。鍵が RSA であること。
+3. 提示されたチェーンの各署名が親鍵で検証でき、自己署名のルートで終わること。
+   ルート公開鍵のハッシュを D1 に初回記録し(TOFU)、変わったら拒否します。
+   正規の切り替え時は該当行を消してから再試行します。
+4. `Signature-256` ヘッダーの RSA-SHA256 署名が本文と一致すること。
+   旧形式の `Signature` ヘッダーしか無い呼び出しは RSA-SHA1 で検証します。
+5. 本文のスキル ID(`context.System.application.applicationId`)が
+   `ALEXA_SKILL_ID` と一致すること。
+6. 本文の `request.timestamp` が現在時刻の前後 150 秒以内であること。
+7. 証明書は URL 単位で D1 に 24 時間キャッシュします。
+   キャッシュ利用時も毎回 1〜6 の検証を行います。
+
+## 公開する場合
+
+個人利用のため公開(ベータテスト・公開申請)はしません。Development のまま使います。
+公開する場合は開発者コンソールの Distribution タブから進めます。
+
+- 公開申請にはスキルアイコン、説明文、プライバシーポリシー URL、利用規約 URL が要ります。
+- 認定ではエンドポイントのセキュリティ検証(署名・時刻・証明書の確認)が審査されます。
+  本 Worker は署名(`Signature-256` 優先)・時刻・証明書チェーン・スキル ID を検証します。
+- 公開前に Test タブの全発話とルーティンの再試行、D1 の上限到達時の挙動を確認します。
 
 ## 料金
 
@@ -180,7 +202,8 @@ D1 無料枠(読み500万行/日・書き10万行/日)に十分収まります�
 | `POST /command` が 401 | `ALEXA_WORKER_SECRET` が wrangler 側と手元の環境変数で一致しているか |
 | `GET /command` が 401 | M5Stack の時計(NTP)、nonce の使い回し、署名対象の path と空ボディ |
 | いつも `{"command":null}` | 置いた命令が 60 秒以内か、D1 マイグレーションの適用済みか |
-| スキルが黙る・400が多い | エンドポイント URL の `/alexa`、対話モデルの Build 済みか |
+| スキルが黙る・400が多い | エンドポイント URL の `/alexa`、対話モデルの Build 済みか、スキル ID の登録 |
+| ルートピンの不一致で 400 | Amazon 側の正規切り替えの可能性。D1 の `alexa_root_pins` の該当行を消して再試行し、直らなければ戻す |
 | ルーティンが反応しない | 呼び出し名と対話モデルの Build 済みか、カスタム動作の文 |
 | D1 の上限エラー | 無料枠超過。取り出し間隔を伸ばすか、有料化せず失敗として扱う |
 

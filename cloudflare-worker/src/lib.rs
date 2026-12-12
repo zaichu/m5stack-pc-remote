@@ -20,6 +20,9 @@ pub const SQL_INSERT_NONCE: &str = "INSERT INTO seen_nonces (nonce, created_at) 
 pub const SQL_CLEANUP_NONCES: &str = "DELETE FROM seen_nonces WHERE created_at < ?1";
 pub const SQL_FIND_CERT: &str = "SELECT pem, fetched_at FROM alexa_certs WHERE url = ?1";
 pub const SQL_UPSERT_CERT: &str = "INSERT INTO alexa_certs (url, pem, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT (url) DO UPDATE SET pem = excluded.pem, fetched_at = excluded.fetched_at";
+pub const SQL_FIND_ROOT_PIN: &str =
+    "SELECT root_spki_sha256 FROM alexa_root_pins WHERE chain_url = ?1";
+pub const SQL_UPSERT_ROOT_PIN: &str = "INSERT INTO alexa_root_pins (chain_url, root_spki_sha256, pinned_at) VALUES (?1, ?2, ?3) ON CONFLICT (chain_url) DO UPDATE SET root_spki_sha256 = excluded.root_spki_sha256, pinned_at = excluded.pinned_at";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutError {
@@ -119,8 +122,26 @@ pub fn verify_alexa_signature(public_key_pkcs1_der: &[u8], body: &[u8], signatur
         return false;
     };
     public_key
+        .pkcs1v15_verify::<sha2::Sha256>(body, signature)
+        .is_ok()
+}
+
+pub fn verify_alexa_signature_legacy(
+    public_key_pkcs1_der: &[u8],
+    body: &[u8],
+    signature: &[u8],
+) -> bool {
+    use rsa::pkcs1::DecodeRsaPublicKey;
+    let Ok(public_key) = rsa::PublicKey::from_pkcs1_der(public_key_pkcs1_der) else {
+        return false;
+    };
+    public_key
         .pkcs1v15_verify::<sha1::Sha1>(body, signature)
         .is_ok()
+}
+
+pub const fn d1_int(value: i64) -> f64 {
+    value as f64
 }
 
 pub fn leaf_cert_rsa_public_key(cert_der: &[u8], now_unix: i64) -> Option<Vec<u8>> {
@@ -130,17 +151,17 @@ pub fn leaf_cert_rsa_public_key(cert_der: &[u8], now_unix: i64) -> Option<Vec<u8
     if !cert.validity().is_valid_at(now) {
         return None;
     }
-    let has_dns_san = cert
+    let has_alexa_san = cert
         .subject_alternative_name()
         .ok()
         .flatten()
         .is_some_and(|san| {
-            san.value
-                .general_names
-                .iter()
-                .any(|name| matches!(name, GeneralName::DNSName(_)))
+            san.value.general_names.iter().any(|name| {
+                matches!(name, GeneralName::DNSName(dns)
+                    if AsRef::<str>::as_ref(dns) == "echo-api.amazon.com")
+            })
         });
-    if !has_dns_san {
+    if !has_alexa_san {
         return None;
     }
     let spki = &cert.tbs_certificate.subject_pki;
@@ -152,6 +173,87 @@ pub fn leaf_cert_rsa_public_key(cert_der: &[u8], now_unix: i64) -> Option<Vec<u8
 
 pub const fn cert_cache_fresh(fetched_at: i64, now_unix: i64) -> bool {
     now_unix.saturating_sub(fetched_at) <= ALEXA_CERT_CACHE_SECS
+}
+
+pub fn root_spki_sha256_hex(root_spki_der: &[u8]) -> String {
+    use rsa::sha2::Digest;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(root_spki_der);
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));
+        hex.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
+    }
+    hex
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinDecision {
+    FirstPin,
+    Match,
+    Mismatch,
+}
+
+pub fn check_root_pin(stored_hex: Option<&str>, current_hex: &str) -> PinDecision {
+    match stored_hex {
+        None => PinDecision::FirstPin,
+        Some(stored) if stored == current_hex => PinDecision::Match,
+        _ => PinDecision::Mismatch,
+    }
+}
+
+pub fn verify_cert_chain(chain_der: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
+    use x509_parser::prelude::*;
+    if chain_der.is_empty() {
+        return None;
+    }
+    let mut certs = Vec::with_capacity(chain_der.len());
+    for der in chain_der {
+        let (_, cert) = X509Certificate::from_der(der).ok()?;
+        certs.push(cert);
+    }
+    for pair in certs.windows(2) {
+        if !cert_signed_by(&pair[0], &pair[1]) {
+            return None;
+        }
+    }
+    let root = certs.last()?;
+    if root.subject() != root.issuer() {
+        return None;
+    }
+    if !cert_signed_by(root, root) {
+        return None;
+    }
+    let root_spki = root.tbs_certificate.subject_pki.raw.to_vec();
+    Some((chain_der[0].clone(), root_spki))
+}
+
+fn cert_signed_by(
+    child: &x509_parser::certificate::X509Certificate<'_>,
+    issuer: &x509_parser::certificate::X509Certificate<'_>,
+) -> bool {
+    let issuer_spki = &issuer.tbs_certificate.subject_pki;
+    if issuer_spki.algorithm.algorithm.to_id_string() != "1.2.840.113549.1.1.1" {
+        return false;
+    }
+    let public_key = issuer_spki.subject_public_key.data.as_ref();
+    let signed: &[u8] = child.tbs_certificate.as_ref();
+    let signature = child.signature_value.data.as_ref();
+    match child.signature_algorithm.algorithm.to_id_string().as_str() {
+        "1.2.840.113549.1.1.11" => verify_alexa_signature(public_key, signed, signature),
+        "1.2.840.113549.1.1.5" => verify_alexa_signature_legacy(public_key, signed, signature),
+        _ => false,
+    }
+}
+
+pub fn parse_chain_pems(chain_pem: &str) -> Vec<Vec<u8>> {
+    pem::parse_many(chain_pem)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|block| block.tag() == "CERTIFICATE")
+        .map(|block| block.into_contents())
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -166,6 +268,14 @@ pub struct AlexaView {
     pub intent_name: Option<String>,
     pub timestamp: String,
     pub session_pending: Option<String>,
+    pub application_id: Option<String>,
+}
+
+pub fn is_skill_allowed(request_application_id: Option<&str>, expected: &str) -> bool {
+    match request_application_id {
+        Some(actual) => !expected.is_empty() && actual == expected,
+        None => false,
+    }
 }
 
 pub fn parse_alexa_request(body: &[u8]) -> Result<AlexaView, AlexaParseError> {
@@ -192,11 +302,16 @@ pub fn parse_alexa_request(body: &[u8]) -> Result<AlexaView, AlexaParseError> {
         .pointer("/session/attributes/pending")
         .and_then(|entry| entry.as_str())
         .map(str::to_string);
+    let application_id = value
+        .pointer("/context/System/application/applicationId")
+        .and_then(|entry| entry.as_str())
+        .map(str::to_string);
     Ok(AlexaView {
         request_type,
         intent_name,
         timestamp,
         session_pending,
+        application_id,
     })
 }
 
@@ -355,6 +470,7 @@ mod entry {
 
     const SKILL_SECRET_BINDING: &str = "ALEXA_WORKER_SECRET";
     const BRIDGE_SECRET_BINDING: &str = "BRIDGE_SHARED_SECRET";
+    const SKILL_ID_BINDING: &str = "ALEXA_SKILL_ID";
 
     fn now_unix() -> i64 {
         (worker::Date::now().as_millis() / 1000) as i64
@@ -370,6 +486,11 @@ mod entry {
     struct CertRow {
         pem: String,
         fetched_at: i64,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RootPinRow {
+        root_spki_sha256: String,
     }
 
     #[event(fetch)]
@@ -444,15 +565,15 @@ mod entry {
             return Response::error("unauthorized", 401);
         }
         db.prepare(SQL_INSERT_NONCE)
-            .bind(&[JsValue::from(nonce.as_str()), JsValue::from(now)])?
+            .bind(&[JsValue::from(nonce.as_str()), JsValue::from(d1_int(now))])?
             .run()
             .await?;
         db.prepare(SQL_CLEANUP_EXPIRED)
-            .bind(&[JsValue::from(now - COMMAND_TTL_SECS)])?
+            .bind(&[JsValue::from(d1_int(now - COMMAND_TTL_SECS))])?
             .run()
             .await?;
         db.prepare(SQL_CLEANUP_NONCES)
-            .bind(&[JsValue::from(now - NONCE_KEEP_SECS)])?
+            .bind(&[JsValue::from(d1_int(now - NONCE_KEEP_SECS))])?
             .run()
             .await?;
         match db.prepare(SQL_TAKE_PENDING).first::<TakenRow>(None).await? {
@@ -466,7 +587,11 @@ mod entry {
 
     async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
         let headers = req.headers();
-        let signature = headers
+        let signature_256 = headers
+            .get("signature-256")?
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let signature_legacy = headers
             .get("signature")?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
@@ -474,8 +599,9 @@ mod entry {
             .get("signaturecertchainurl")?
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
-        let (signature, cert_url) = match (signature, cert_url) {
-            (Some(signature), Some(cert_url)) => (signature, cert_url),
+        let (signature, use_sha256, cert_url) = match (signature_256, signature_legacy, cert_url) {
+            (Some(signature), _, Some(cert_url)) => (signature, true, cert_url),
+            (None, Some(signature), Some(cert_url)) => (signature, false, cert_url),
             _ => return Response::error("bad request", 400),
         };
         if !alexa_cert_url_ok(&cert_url) {
@@ -493,16 +619,31 @@ mod entry {
         if !alexa_request_fresh(&view.timestamp, now) {
             return Response::error("bad request", 400);
         }
+        let skill_id = env.secret(SKILL_ID_BINDING)?.to_string();
+        if !is_skill_allowed(view.application_id.as_deref(), &skill_id) {
+            return Response::error("bad request", 400);
+        }
         let Some(signature) = decode_alexa_signature(&signature) else {
             return Response::error("bad request", 400);
         };
-        let Some(cert_der) = cached_or_fetch_cert(env, &cert_url, now).await? else {
+        let Some(chain) = cached_or_fetch_chain(env, &cert_url, now).await? else {
             return Response::error("bad request", 400);
         };
-        let Some(public_key) = leaf_cert_rsa_public_key(&cert_der, now) else {
+        let Some((leaf_der, root_spki)) = verify_cert_chain(&chain) else {
             return Response::error("bad request", 400);
         };
-        if !verify_alexa_signature(&public_key, body.as_bytes(), &signature) {
+        if !check_chain_root_pin(env, &cert_url, &root_spki, now).await? {
+            return Response::error("bad request", 400);
+        }
+        let Some(public_key) = leaf_cert_rsa_public_key(&leaf_der, now) else {
+            return Response::error("bad request", 400);
+        };
+        let verified = if use_sha256 {
+            verify_alexa_signature(&public_key, body.as_bytes(), &signature)
+        } else {
+            verify_alexa_signature_legacy(&public_key, body.as_bytes(), &signature)
+        };
+        if !verified {
             return Response::error("bad request", 400);
         }
         let (store, speech) = plan_alexa(
@@ -513,7 +654,7 @@ mod entry {
         if let Some(command) = store {
             env.d1(DB_BINDING)?
                 .prepare(SQL_UPSERT_PENDING)
-                .bind(&[JsValue::from(command.as_str()), JsValue::from(now)])?
+                .bind(&[JsValue::from(command.as_str()), JsValue::from(d1_int(now))])?
                 .run()
                 .await?;
         }
@@ -522,7 +663,42 @@ mod entry {
         Response::from_json(&json)
     }
 
-    async fn cached_or_fetch_cert(env: &Env, cert_url: &str, now: i64) -> Result<Option<Vec<u8>>> {
+    async fn check_chain_root_pin(
+        env: &Env,
+        chain_url: &str,
+        root_spki: &[u8],
+        now: i64,
+    ) -> Result<bool> {
+        let db = env.d1(DB_BINDING)?;
+        let current = root_spki_sha256_hex(root_spki);
+        let stored = db
+            .prepare(SQL_FIND_ROOT_PIN)
+            .bind(&[JsValue::from(chain_url)])?
+            .first::<RootPinRow>(None)
+            .await?
+            .map(|row| row.root_spki_sha256);
+        match check_root_pin(stored.as_deref(), &current) {
+            PinDecision::Match => Ok(true),
+            PinDecision::Mismatch => Ok(false),
+            PinDecision::FirstPin => {
+                db.prepare(SQL_UPSERT_ROOT_PIN)
+                    .bind(&[
+                        JsValue::from(chain_url),
+                        JsValue::from(current.as_str()),
+                        JsValue::from(d1_int(now)),
+                    ])?
+                    .run()
+                    .await?;
+                Ok(true)
+            }
+        }
+    }
+
+    async fn cached_or_fetch_chain(
+        env: &Env,
+        cert_url: &str,
+        now: i64,
+    ) -> Result<Option<Vec<Vec<u8>>>> {
         let db = env.d1(DB_BINDING)?;
         if let Some(row) = db
             .prepare(SQL_FIND_CERT)
@@ -530,31 +706,30 @@ mod entry {
             .first::<CertRow>(None)
             .await?
             && cert_cache_fresh(row.fetched_at, now)
-            && let Ok(pem) = pem::parse(row.pem)
         {
-            return Ok(Some(pem.into_contents()));
+            let cached = parse_chain_pems(&row.pem);
+            if !cached.is_empty() {
+                return Ok(Some(cached));
+            }
         }
         let parsed = match Url::parse(cert_url) {
             Ok(url) => url,
             Err(_) => return Ok(None),
         };
         let text = Fetch::Url(parsed).send().await?.text().await?;
-        let pem = match pem::parse(&text) {
-            Ok(pem) => pem,
-            Err(_) => return Ok(None),
-        };
-        if pem.tag() != "CERTIFICATE" {
+        let chain = parse_chain_pems(&text);
+        if chain.is_empty() {
             return Ok(None);
         }
         db.prepare(SQL_UPSERT_CERT)
             .bind(&[
                 JsValue::from(cert_url),
                 JsValue::from(text.as_str()),
-                JsValue::from(now),
+                JsValue::from(d1_int(now)),
             ])?
             .run()
             .await?;
-        Ok(Some(pem.into_contents()))
+        Ok(Some(chain))
     }
 }
 
@@ -799,10 +974,13 @@ mod tests {
     }
 
     #[test]
-    fn parse_alexa_request_reads_intent_and_session() {
+    fn parse_alexa_request_reads_intent_session_and_skill() {
         let body = serde_json::json!({
             "version": "1.0",
             "session": { "attributes": { "pending": "shutdown" } },
+            "context": {
+                "System": { "application": { "applicationId": "amzn1.ask.skill.123" } },
+            },
             "request": {
                 "type": "IntentRequest",
                 "requestId": "id",
@@ -815,6 +993,121 @@ mod tests {
         assert_eq!(view.intent_name, Some("AMAZON.YesIntent".to_string()));
         assert_eq!(view.timestamp, "2026-12-12T00:00:00Z");
         assert_eq!(view.session_pending, Some("shutdown".to_string()));
+        assert_eq!(view.application_id, Some("amzn1.ask.skill.123".to_string()));
+    }
+
+    #[test]
+    fn skill_id_check_needs_exact_match() {
+        assert!(is_skill_allowed(
+            Some("amzn1.ask.skill.123"),
+            "amzn1.ask.skill.123"
+        ));
+        assert!(!is_skill_allowed(
+            Some("amzn1.ask.skill.999"),
+            "amzn1.ask.skill.123"
+        ));
+        assert!(!is_skill_allowed(None, "amzn1.ask.skill.123"));
+        assert!(!is_skill_allowed(Some("amzn1.ask.skill.123"), ""));
+    }
+
+    #[test]
+    fn d1_int_keeps_unix_timestamps_exact() {
+        assert_eq!(d1_int(1_700_000_000), 1_700_000_000.0);
+        assert_eq!(d1_int(0), 0.0);
+        assert_eq!(d1_int(9_007_199_254_740_991), 9_007_199_254_740_991.0);
+    }
+
+    #[test]
+    fn check_root_pin_tracks_first_seen_root() {
+        assert_eq!(check_root_pin(None, "ab"), PinDecision::FirstPin);
+        assert_eq!(check_root_pin(Some("ab"), "ab"), PinDecision::Match);
+        assert_eq!(check_root_pin(Some("ab"), "cd"), PinDecision::Mismatch);
+    }
+
+    #[test]
+    fn root_spki_hash_is_stable_hex() {
+        let first = root_spki_sha256_hex(b"root-a");
+        let second = root_spki_sha256_hex(b"root-a");
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 64);
+        assert_ne!(first, root_spki_sha256_hex(b"root-b"));
+    }
+
+    #[test]
+    fn parse_chain_pems_reads_every_certificate_block() {
+        let first = rsa_test_cert_pem(vec!["a.example.com".to_string()]);
+        let second = rsa_test_cert_pem(vec!["b.example.com".to_string()]);
+        let chain = parse_chain_pems(&format!("{first}\n{second}"));
+        assert_eq!(chain.len(), 2);
+        assert!(parse_chain_pems("not pem").is_empty());
+        assert!(parse_chain_pems("").is_empty());
+    }
+
+    fn rsa_test_spki_der(private: &rsa::PrivateKey) -> Vec<u8> {
+        use rsa::pkcs8::EncodePublicKey;
+        EncodePublicKey::to_public_key_der(&private.to_public_key())
+            .unwrap()
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn rsa_test_cert_pem(sans: Vec<String>) -> String {
+        let params = rcgen::CertificateParams::new(sans).unwrap();
+        params
+            .self_signed(&RsaTestSigner::generate())
+            .unwrap()
+            .pem()
+    }
+
+    fn rsa_test_chain() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let root_key = rsa_test_key();
+        let root_pkcs1 = rsa_test_public_der(&root_key);
+        let root_spki = rsa_test_spki_der(&root_key);
+        let root_signer = RsaTestSigner {
+            key: root_key,
+            public_der: root_pkcs1,
+        };
+        let root_params =
+            rcgen::CertificateParams::new(vec!["root.example.com".to_string()]).unwrap();
+        let root_der = root_params
+            .self_signed(&root_signer)
+            .unwrap()
+            .der()
+            .to_vec();
+        let issuer = rcgen::Issuer::from_params(&root_params, root_signer);
+        let leaf_signer = RsaTestSigner::generate();
+        let leaf_params =
+            rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]).unwrap();
+        let leaf_der = leaf_params
+            .signed_by(&leaf_signer, &issuer)
+            .unwrap()
+            .der()
+            .to_vec();
+        (leaf_der, root_der, root_spki)
+    }
+
+    #[test]
+    fn cert_chain_links_must_verify_to_a_self_signed_root() {
+        let (leaf_der, root_der, root_spki) = rsa_test_chain();
+        let verified = verify_cert_chain(&[leaf_der.clone(), root_der.clone()]);
+        assert!(verified.is_some());
+        let (leaf_back, root_back) = verified.unwrap();
+        assert_eq!(leaf_back, leaf_der);
+        assert_eq!(root_back, root_spki);
+
+        let mut tampered = leaf_der.clone();
+        tampered[10] ^= 0xff;
+        assert_eq!(verify_cert_chain(&[tampered, root_der.clone()]), None);
+
+        assert_eq!(
+            verify_cert_chain(&[root_der.clone(), leaf_der.clone()]),
+            None
+        );
+
+        assert_eq!(verify_cert_chain(&[leaf_der]), None);
+
+        assert_eq!(verify_cert_chain(&[]), None);
+        assert_eq!(verify_cert_chain(&[b"bogus".to_vec()]), None);
     }
 
     #[test]
@@ -897,11 +1190,11 @@ mod tests {
     }
 
     #[test]
-    fn alexa_signature_verifies_rsa_sha1_over_body() {
+    fn alexa_signature_verifies_rsa_sha256_over_body() {
         let private = rsa_test_key();
         let public_der = rsa_test_public_der(&private);
         let body = br#"{"version":"1.0"}"#;
-        let signature = private.pkcs1v15_sign::<sha1::Sha1>(body).unwrap();
+        let signature = private.pkcs1v15_sign::<sha2::Sha256>(body).unwrap();
         assert!(verify_alexa_signature(
             &public_der,
             body,
@@ -914,6 +1207,29 @@ mod tests {
         ));
         assert!(!verify_alexa_signature(&public_der, body, b"bogus"));
         assert!(!verify_alexa_signature(b"bogus", body, signature.as_ref()));
+    }
+
+    #[test]
+    fn alexa_signature_legacy_verifies_rsa_sha1_over_body() {
+        let private = rsa_test_key();
+        let public_der = rsa_test_public_der(&private);
+        let body = br#"{"version":"1.0"}"#;
+        let signature = private.pkcs1v15_sign::<sha1::Sha1>(body).unwrap();
+        assert!(verify_alexa_signature_legacy(
+            &public_der,
+            body,
+            signature.as_ref()
+        ));
+        assert!(!verify_alexa_signature_legacy(
+            &public_der,
+            b"tampered",
+            signature.as_ref()
+        ));
+        assert!(!verify_alexa_signature(
+            &public_der,
+            body,
+            signature.as_ref()
+        ));
     }
 
     #[test]
