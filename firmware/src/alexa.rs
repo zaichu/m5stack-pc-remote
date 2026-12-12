@@ -94,7 +94,7 @@ fn connect_and_serve(
     .ok_or("alexa ws url is not a valid https URL")?;
     let ws_config = EspWebSocketClientConfig {
         crt_bundle_attach: Some(esp_idf_sys::esp_crt_bundle_attach),
-        disable_auto_reconnect: true,
+        disable_auto_reconnect: false,
         disable_pingpong_discon: false,
         ping_interval_sec: Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS),
         pingpong_timeout_sec: Duration::from_secs(10),
@@ -102,13 +102,13 @@ fn connect_and_serve(
         keep_alive_interval: Some(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS)),
         buffer_size: 1024,
         task_stack: 4096,
-        network_timeout_ms: Duration::from_secs(10),
-        reconnect_timeout_ms: Duration::from_secs(10),
+        network_timeout_ms: Duration::from_secs(5),
+        reconnect_timeout_ms: Duration::from_secs(1),
         ..Default::default()
     };
     let (tx, rx) = mpsc::channel::<WsEvent>();
     let guard = lock_https(https_lock);
-    let client = EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(10), {
+    let client = EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(3), {
         let tx = tx.clone();
         move |event| match event {
             Ok(event) => match &event.event_type {
@@ -132,15 +132,16 @@ fn connect_and_serve(
     })?;
     drop(tx);
     let first = rx.recv_timeout(CONNECT_TIMEOUT);
-    drop(guard);
     let mut connected = false;
     let mut last: Option<alexa_command::PendingCommand> = None;
     match first {
         Ok(WsEvent::Connected) => {
+            drop(guard);
             connected = true;
             println!("alexa ws connected");
         }
         Ok(WsEvent::Message(bytes)) => {
+            drop(guard);
             connected = true;
             println!("alexa ws connected");
             handle_message(
@@ -154,9 +155,13 @@ fn connect_and_serve(
             );
         }
         Ok(WsEvent::Disconnected) => {
+            drop(client);
+            drop(guard);
             return Err("alexa ws disconnected before connect".into());
         }
         Err(_) => {
+            drop(client);
+            drop(guard);
             return Err("alexa ws connect timeout".into());
         }
     }
