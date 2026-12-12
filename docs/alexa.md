@@ -176,7 +176,7 @@ M5Stack の WebSocket 受け取り(#315)はこの仕様に従います。
   WebSocket は無効です。接続に成功したら待ち時間は 5 秒に戻し、
   切れたら 5 秒から倍々に伸ばしてつなぎ直し、上限は 60 秒です。
   生存確認は 30 秒間隔の protocol ping で、切れても Telegram 処理と画面更新は止めません。
-  WS の接続開始は Telegram と同じ HttpsLock の内側で行い、
+  WS の接続確立まで Telegram と同じ HttpsLock を保持し、
   TLS ハンドシェイクの同時実行を避けます。定常の 2 本同時張りは
   `CONFIG_MBEDTLS_DYNAMIC_BUFFER` で賄う想定のため、実機で Telegram との
   同時動作を確かめてから使います。

@@ -104,34 +104,35 @@ fn connect_and_serve(
         ..Default::default()
     };
     let (tx, rx) = mpsc::channel::<WsEvent>();
-    let client = {
-        let _guard = lock_https(https_lock);
-        EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(10), {
-            let tx = tx.clone();
-            move |event| match event {
-                Ok(event) => match &event.event_type {
-                    esp_idf_svc::ws::client::WebSocketEventType::Connected => {
-                        let _ = tx.send(WsEvent::Connected);
-                    }
-                    esp_idf_svc::ws::client::WebSocketEventType::Text(text) => {
-                        let _ = tx.send(WsEvent::Message(text.as_bytes().to_vec()));
-                    }
-                    esp_idf_svc::ws::client::WebSocketEventType::Disconnected
-                    | esp_idf_svc::ws::client::WebSocketEventType::Closed
-                    | esp_idf_svc::ws::client::WebSocketEventType::Close(_) => {
-                        let _ = tx.send(WsEvent::Disconnected);
-                    }
-                    _ => {}
-                },
-                Err(_) => {
+    let guard = lock_https(https_lock);
+    let client = EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(10), {
+        let tx = tx.clone();
+        move |event| match event {
+            Ok(event) => match &event.event_type {
+                esp_idf_svc::ws::client::WebSocketEventType::Connected => {
+                    let _ = tx.send(WsEvent::Connected);
+                }
+                esp_idf_svc::ws::client::WebSocketEventType::Text(text) => {
+                    let _ = tx.send(WsEvent::Message(text.as_bytes().to_vec()));
+                }
+                esp_idf_svc::ws::client::WebSocketEventType::Disconnected
+                | esp_idf_svc::ws::client::WebSocketEventType::Closed
+                | esp_idf_svc::ws::client::WebSocketEventType::Close(_) => {
                     let _ = tx.send(WsEvent::Disconnected);
                 }
+                _ => {}
+            },
+            Err(_) => {
+                let _ = tx.send(WsEvent::Disconnected);
             }
-        })?
-    };
+        }
+    })?;
     drop(tx);
+    let first = rx.recv_timeout(Duration::from_secs(15));
+    drop(guard);
     let mut connected = false;
-    match rx.recv_timeout(Duration::from_secs(15)) {
+    let mut last: Option<alexa_command::PendingCommand> = None;
+    match first {
         Ok(WsEvent::Connected) => {
             connected = true;
             println!("alexa ws connected");
@@ -145,7 +146,7 @@ fn connect_and_serve(
                 power_lock,
                 operation_lock,
                 wake_watch,
-                &mut None,
+                &mut last,
                 &bytes,
             );
         }
@@ -156,7 +157,6 @@ fn connect_and_serve(
             return Err("alexa ws connect timeout".into());
         }
     }
-    let mut last: Option<alexa_command::PendingCommand> = None;
     loop {
         match rx.recv_timeout(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS + 30)) {
             Ok(WsEvent::Connected) => {
