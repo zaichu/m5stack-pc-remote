@@ -92,6 +92,10 @@ pub enum WsUpgrade {
     AcceptReplace,
 }
 
+pub const fn ws_authenticated(signature_ok: bool, nonce_unused: bool) -> bool {
+    signature_ok && nonce_unused
+}
+
 pub const fn decide_ws_upgrade(authenticated: bool, has_old: bool) -> WsUpgrade {
     if !authenticated {
         WsUpgrade::Reject
@@ -553,9 +557,24 @@ mod entry {
                 None => return Response::error("unauthorized", 401),
             };
             let secret = self.env.secret(BRIDGE_SECRET_BINDING)?.to_string();
-            let authenticated =
+            let signature_ok =
                 is_ws_auth_valid(secret.as_bytes(), timestamp, &nonce, &signature, now_unix());
-            match decide_ws_upgrade(authenticated, !self.state.get_websockets().is_empty()) {
+            let nonce_unused = if signature_ok {
+                let key = format!("nonce:{nonce}");
+                let seen: Option<i64> = self.state.storage().get(&key).await?;
+                if seen.is_some() {
+                    false
+                } else {
+                    self.state.storage().put(&key, now_unix()).await?;
+                    true
+                }
+            } else {
+                false
+            };
+            match decide_ws_upgrade(
+                ws_authenticated(signature_ok, nonce_unused),
+                !self.state.get_websockets().is_empty(),
+            ) {
                 WsUpgrade::Reject => return Response::error("unauthorized", 401),
                 WsUpgrade::AcceptFresh => {}
                 WsUpgrade::AcceptReplace => {
@@ -564,12 +583,6 @@ mod entry {
                     }
                 }
             }
-            let key = format!("nonce:{nonce}");
-            let seen: Option<i64> = self.state.storage().get(&key).await?;
-            if seen.is_some() {
-                return Response::error("unauthorized", 401);
-            }
-            self.state.storage().put(&key, now_unix()).await?;
             let pair = WebSocketPair::new()?;
             self.state.accept_web_socket(&pair.server);
             Response::from_websocket(pair.client)
@@ -1322,6 +1335,14 @@ mod tests {
 
     #[test]
     fn ws_upgrade_rejects_before_touching_old_connections() {
+        assert!(ws_authenticated(true, true));
+        assert!(!ws_authenticated(true, false));
+        assert!(!ws_authenticated(false, true));
+        assert!(!ws_authenticated(false, false));
+        assert_eq!(
+            decide_ws_upgrade(ws_authenticated(true, false), true),
+            WsUpgrade::Reject
+        );
         assert_eq!(decide_ws_upgrade(false, false), WsUpgrade::Reject);
         assert_eq!(decide_ws_upgrade(false, true), WsUpgrade::Reject);
         assert_eq!(decide_ws_upgrade(true, false), WsUpgrade::AcceptFresh);

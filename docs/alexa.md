@@ -162,6 +162,7 @@ M5Stack の取り出し実装(#311)はこの仕様に従います。
   接続後は Hibernation API で待機し、生存確認は
   `setWebSocketAutoResponse` の `ping`→`pong` で応答します(Durable Object を起こしません)。
   nonce の使い回しは Durable Object 側の記録で塞ぎます。
+  再接続のたびに新しい nonce を使うこと(使い回しは 401 になります)。
 - Durable Object: クラス `PushHub`、binding `PUSH_DO`、名前 `m5stack` の1つだけを使います。
   無料プランで使える SQLite 版(`new_sqlite_classes`、migration `v1`)です。
   Hibernation 中の待ち時間は課金・上限の対象になりません。
