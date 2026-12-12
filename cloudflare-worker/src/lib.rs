@@ -20,9 +20,9 @@ pub const SQL_INSERT_NONCE: &str = "INSERT INTO seen_nonces (nonce, created_at) 
 pub const SQL_CLEANUP_NONCES: &str = "DELETE FROM seen_nonces WHERE created_at < ?1";
 pub const SQL_FIND_CERT: &str = "SELECT pem, fetched_at FROM alexa_certs WHERE url = ?1";
 pub const SQL_UPSERT_CERT: &str = "INSERT INTO alexa_certs (url, pem, fetched_at) VALUES (?1, ?2, ?3) ON CONFLICT (url) DO UPDATE SET pem = excluded.pem, fetched_at = excluded.fetched_at";
-pub const SQL_FIND_ROOT_PIN: &str =
-    "SELECT root_spki_sha256 FROM alexa_root_pins WHERE chain_url = ?1";
-pub const SQL_UPSERT_ROOT_PIN: &str = "INSERT INTO alexa_root_pins (chain_url, root_spki_sha256, pinned_at) VALUES (?1, ?2, ?3) ON CONFLICT (chain_url) DO UPDATE SET root_spki_sha256 = excluded.root_spki_sha256, pinned_at = excluded.pinned_at";
+
+pub const TRUSTED_CHAIN_CA_SPKI_SHA256: &str =
+    "25b41b506e4930952823a6eb9f1d31def645ea38a5c6c6a96d71957e384df058";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutError {
@@ -188,22 +188,7 @@ pub fn root_spki_sha256_hex(root_spki_der: &[u8]) -> String {
     hex
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PinDecision {
-    FirstPin,
-    Match,
-    Mismatch,
-}
-
-pub fn check_root_pin(stored_hex: Option<&str>, current_hex: &str) -> PinDecision {
-    match stored_hex {
-        None => PinDecision::FirstPin,
-        Some(stored) if stored == current_hex => PinDecision::Match,
-        _ => PinDecision::Mismatch,
-    }
-}
-
-pub fn verify_cert_chain(chain_der: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
+pub fn verify_cert_chain(chain_der: &[Vec<u8>], trusted_spki_sha256_hex: &str) -> Option<Vec<u8>> {
     use x509_parser::prelude::*;
     if chain_der.is_empty() {
         return None;
@@ -218,15 +203,14 @@ pub fn verify_cert_chain(chain_der: &[Vec<u8>]) -> Option<(Vec<u8>, Vec<u8>)> {
             return None;
         }
     }
-    let root = certs.last()?;
-    if root.subject() != root.issuer() {
+    let trusted = certs.iter().any(|cert| {
+        let spki: &[u8] = cert.tbs_certificate.subject_pki.raw;
+        root_spki_sha256_hex(spki) == trusted_spki_sha256_hex
+    });
+    if !trusted {
         return None;
     }
-    if !cert_signed_by(root, root) {
-        return None;
-    }
-    let root_spki = root.tbs_certificate.subject_pki.raw.to_vec();
-    Some((chain_der[0].clone(), root_spki))
+    Some(chain_der[0].clone())
 }
 
 fn cert_signed_by(
@@ -488,11 +472,6 @@ mod entry {
         fetched_at: i64,
     }
 
-    #[derive(serde::Deserialize)]
-    struct RootPinRow {
-        root_spki_sha256: String,
-    }
-
     #[event(fetch)]
     pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
@@ -522,7 +501,10 @@ mod entry {
         };
         env.d1(DB_BINDING)?
             .prepare(SQL_UPSERT_PENDING)
-            .bind(&[JsValue::from(command.as_str()), JsValue::from(now_unix())])?
+            .bind(&[
+                JsValue::from(command.as_str()),
+                JsValue::from(d1_int(now_unix())),
+            ])?
             .run()
             .await?;
         Response::from_json(&serde_json::json!({ "ok": true }))
@@ -629,12 +611,9 @@ mod entry {
         let Some(chain) = cached_or_fetch_chain(env, &cert_url, now).await? else {
             return Response::error("bad request", 400);
         };
-        let Some((leaf_der, root_spki)) = verify_cert_chain(&chain) else {
+        let Some(leaf_der) = verify_cert_chain(&chain, TRUSTED_CHAIN_CA_SPKI_SHA256) else {
             return Response::error("bad request", 400);
         };
-        if !check_chain_root_pin(env, &cert_url, &root_spki, now).await? {
-            return Response::error("bad request", 400);
-        }
         let Some(public_key) = leaf_cert_rsa_public_key(&leaf_der, now) else {
             return Response::error("bad request", 400);
         };
@@ -661,37 +640,6 @@ mod entry {
         let json: serde_json::Value =
             serde_json::from_str(&alexa_response_json(&speech)).unwrap_or_default();
         Response::from_json(&json)
-    }
-
-    async fn check_chain_root_pin(
-        env: &Env,
-        chain_url: &str,
-        root_spki: &[u8],
-        now: i64,
-    ) -> Result<bool> {
-        let db = env.d1(DB_BINDING)?;
-        let current = root_spki_sha256_hex(root_spki);
-        let stored = db
-            .prepare(SQL_FIND_ROOT_PIN)
-            .bind(&[JsValue::from(chain_url)])?
-            .first::<RootPinRow>(None)
-            .await?
-            .map(|row| row.root_spki_sha256);
-        match check_root_pin(stored.as_deref(), &current) {
-            PinDecision::Match => Ok(true),
-            PinDecision::Mismatch => Ok(false),
-            PinDecision::FirstPin => {
-                db.prepare(SQL_UPSERT_ROOT_PIN)
-                    .bind(&[
-                        JsValue::from(chain_url),
-                        JsValue::from(current.as_str()),
-                        JsValue::from(d1_int(now)),
-                    ])?
-                    .run()
-                    .await?;
-                Ok(true)
-            }
-        }
     }
 
     async fn cached_or_fetch_chain(
@@ -1018,13 +966,6 @@ mod tests {
     }
 
     #[test]
-    fn check_root_pin_tracks_first_seen_root() {
-        assert_eq!(check_root_pin(None, "ab"), PinDecision::FirstPin);
-        assert_eq!(check_root_pin(Some("ab"), "ab"), PinDecision::Match);
-        assert_eq!(check_root_pin(Some("ab"), "cd"), PinDecision::Mismatch);
-    }
-
-    #[test]
     fn root_spki_hash_is_stable_hex() {
         let first = root_spki_sha256_hex(b"root-a");
         let second = root_spki_sha256_hex(b"root-a");
@@ -1087,27 +1028,86 @@ mod tests {
     }
 
     #[test]
-    fn cert_chain_links_must_verify_to_a_self_signed_root() {
+    fn cert_chain_links_must_verify_against_pinned_ca() {
         let (leaf_der, root_der, root_spki) = rsa_test_chain();
-        let verified = verify_cert_chain(&[leaf_der.clone(), root_der.clone()]);
-        assert!(verified.is_some());
-        let (leaf_back, root_back) = verified.unwrap();
-        assert_eq!(leaf_back, leaf_der);
-        assert_eq!(root_back, root_spki);
-
-        let mut tampered = leaf_der.clone();
-        tampered[10] ^= 0xff;
-        assert_eq!(verify_cert_chain(&[tampered, root_der.clone()]), None);
+        let trusted = root_spki_sha256_hex(&root_spki);
+        assert_eq!(
+            verify_cert_chain(&[leaf_der.clone(), root_der.clone()], &trusted),
+            Some(leaf_der.clone())
+        );
 
         assert_eq!(
-            verify_cert_chain(&[root_der.clone(), leaf_der.clone()]),
+            verify_cert_chain(&[leaf_der.clone(), root_der.clone()], "wrong"),
             None
         );
 
-        assert_eq!(verify_cert_chain(&[leaf_der]), None);
+        let mut tampered = leaf_der.clone();
+        tampered[10] ^= 0xff;
+        assert_eq!(
+            verify_cert_chain(&[tampered, root_der.clone()], &trusted),
+            None
+        );
 
-        assert_eq!(verify_cert_chain(&[]), None);
-        assert_eq!(verify_cert_chain(&[b"bogus".to_vec()]), None);
+        assert_eq!(
+            verify_cert_chain(&[root_der.clone(), leaf_der.clone()], &trusted),
+            None
+        );
+
+        assert_eq!(
+            verify_cert_chain(std::slice::from_ref(&leaf_der), &trusted),
+            None
+        );
+
+        assert_eq!(verify_cert_chain(&[], &trusted), None);
+        assert_eq!(verify_cert_chain(&[b"bogus".to_vec()], &trusted), None);
+    }
+
+    #[test]
+    fn three_level_chain_verifies_against_pinned_intermediate() {
+        let root_key = rsa_test_key();
+        let root_pkcs1 = rsa_test_public_der(&root_key);
+        let root_signer = RsaTestSigner {
+            key: root_key,
+            public_der: root_pkcs1,
+        };
+        let root_params =
+            rcgen::CertificateParams::new(vec!["root.example.com".to_string()]).unwrap();
+        let root_der = root_params
+            .self_signed(&root_signer)
+            .unwrap()
+            .der()
+            .to_vec();
+        let root_issuer = rcgen::Issuer::from_params(&root_params, root_signer);
+
+        let inter_key = rsa_test_key();
+        let inter_spki = rsa_test_spki_der(&inter_key);
+        let inter_pkcs1 = rsa_test_public_der(&inter_key);
+        let inter_signer = RsaTestSigner {
+            key: inter_key,
+            public_der: inter_pkcs1,
+        };
+        let inter_params =
+            rcgen::CertificateParams::new(vec!["inter.example.com".to_string()]).unwrap();
+        let inter_der = inter_params
+            .signed_by(&inter_signer, &root_issuer)
+            .unwrap()
+            .der()
+            .to_vec();
+        let inter_issuer = rcgen::Issuer::from_params(&inter_params, inter_signer);
+
+        let leaf_signer = RsaTestSigner::generate();
+        let leaf_params =
+            rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]).unwrap();
+        let leaf_der = leaf_params
+            .signed_by(&leaf_signer, &inter_issuer)
+            .unwrap()
+            .der()
+            .to_vec();
+
+        let chain = [leaf_der.clone(), inter_der, root_der];
+        let pin = root_spki_sha256_hex(&inter_spki);
+        assert_eq!(verify_cert_chain(&chain, &pin), Some(leaf_der));
+        assert_eq!(verify_cert_chain(&chain, "wrong"), None);
     }
 
     #[test]
