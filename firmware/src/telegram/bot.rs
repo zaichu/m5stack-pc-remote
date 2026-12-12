@@ -447,8 +447,7 @@ impl Client {
         }
     }
 
-    /// `/wake` と `/status` の起動ボタンの共通処理。
-    fn do_wake(&mut self, chat_id: i64) {
+    fn perform_wake(&self) -> bool {
         let _guard = lock_power(&self.power_lock);
         let wol_port = self.settings.wol_port();
         let wol_ok = match net::send_wake_on_lan(&self.config.pc_mac_address, wol_port) {
@@ -461,13 +460,6 @@ impl Client {
                 false
             }
         };
-        // 文言の正本は `wake_check::wake_request_text` /
-        // `wake_check::wake_request_failed_text`(用語集に従いWOLを使わない)。
-        let reply = if wol_ok {
-            wake_check::wake_request_text()
-        } else {
-            wake_check::wake_request_failed_text()
-        };
         drop(_guard);
         if wol_ok {
             // すでにオンなら待機しない。pollingスレッドはUI側の最新状態を
@@ -479,6 +471,19 @@ impl Client {
                 net::check_pc_online(&self.settings.pc_status_addr(), net::STATUS_PROBE_TIMEOUT);
             begin_wake_watch(&self.wake_watch, online_now);
         }
+        wol_ok
+    }
+
+    /// `/wake` と `/status` の起動ボタンの共通処理。
+    fn do_wake(&mut self, chat_id: i64) {
+        let wol_ok = self.perform_wake();
+        // 文言の正本は `wake_check::wake_request_text` /
+        // `wake_check::wake_request_failed_text`(用語集に従いWOLを使わない)。
+        let reply = if wol_ok {
+            wake_check::wake_request_text()
+        } else {
+            wake_check::wake_request_failed_text()
+        };
         self.api.send_message(chat_id, reply);
     }
 
@@ -1163,10 +1168,18 @@ impl Client {
         // 誰かが別の値で呼んだ設定を引きずってcallback_queryが届かなくなり得るため、
         // 必要な種類を毎回明示する。値はJSON配列をpercent-encodeした固定文字列。
         const ALLOWED_UPDATES: &str = "%5B%22message%22%2C%22callback_query%22%5D";
+        let mut long_poll_timeout = self.config.telegram_long_poll_timeout_seconds;
+        if crate::alexa::is_configured(&self.config) {
+            let until_due = self
+                .alexa_next_at
+                .saturating_duration_since(Instant::now())
+                .as_secs();
+            long_poll_timeout = long_poll_timeout.min(until_due.clamp(1, u32::MAX as u64) as u32);
+        }
         let url = format!(
             "{}?timeout={}&offset={}&limit={}&allowed_updates={ALLOWED_UPDATES}",
             self.api.api_url("getUpdates"),
-            self.config.telegram_long_poll_timeout_seconds,
+            long_poll_timeout,
             self.cursor.offset(),
             telegram_cursor::GET_UPDATES_LIMIT,
         );
@@ -1266,26 +1279,7 @@ impl Client {
         }
         match pending.command {
             alexa_command::AlexaCommand::Wake => {
-                let _guard = lock_power(&self.power_lock);
-                let wol_port = self.settings.wol_port();
-                let wol_ok = match net::send_wake_on_lan(&self.config.pc_mac_address, wol_port) {
-                    Ok(()) => {
-                        println!("WOL sent");
-                        true
-                    }
-                    Err(e) => {
-                        println!("WOL failed: {e}");
-                        false
-                    }
-                };
-                drop(_guard);
-                if wol_ok {
-                    let online_now = net::check_pc_online(
-                        &self.settings.pc_status_addr(),
-                        net::STATUS_PROBE_TIMEOUT,
-                    );
-                    begin_wake_watch(&self.wake_watch, online_now);
-                }
+                self.perform_wake();
             }
             alexa_command::AlexaCommand::Shutdown => {
                 let _ = self.run_power_action(PowerAction::Shutdown);
@@ -1294,6 +1288,19 @@ impl Client {
                 let _ = self.run_power_action(PowerAction::Reboot);
             }
         }
+    }
+
+    fn wait_with_alexa(&mut self, duration: Duration) {
+        let start = Instant::now();
+        while let Some(remaining) = duration.checked_sub(start.elapsed()) {
+            if Instant::now() >= self.alexa_next_at {
+                self.poll_alexa_if_due();
+                continue;
+            }
+            let until_due = self.alexa_next_at.saturating_duration_since(Instant::now());
+            std::thread::sleep(remaining.min(until_due));
+        }
+        self.poll_alexa_if_due();
     }
 
     /// 専用スレッドでlong pollingを継続する。
@@ -1307,21 +1314,26 @@ impl Client {
         // NTP同期を短時間だけ待つ。未同期でもpollingは開始し、電源操作の送信側で拒否する。
         net::wait_for_time_sync(net::NTP_SYNC_WAIT);
 
+        if crate::alexa::is_configured(&self.config)
+            && crate::alexa::take_url(&self.config.alexa_worker_url).is_none()
+        {
+            println!("alexa: worker URL is not a valid https URL; polling disabled");
+        }
+
         let mut backoff = BACKOFF_MIN;
         *lock_state(&state) = State::Polling;
 
         loop {
-            self.poll_alexa_if_due();
             match self.poll_once() {
                 Ok(()) => {
                     backoff = BACKOFF_MIN;
                     *lock_state(&state) = State::Polling;
-                    std::thread::sleep(Duration::from_millis(50));
+                    self.wait_with_alexa(Duration::from_millis(50));
                 }
                 Err(e) => {
                     println!("telegram poll error: {e}");
                     *lock_state(&state) = State::Error;
-                    std::thread::sleep(backoff);
+                    self.wait_with_alexa(backoff);
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }
             }

@@ -63,7 +63,7 @@ pub fn bearer_matches(provided: &str, expected: &str) -> bool {
         == 0
 }
 
-pub fn parse_take_response(body: &[u8], now: i64) -> Option<PendingCommand> {
+pub fn parse_take_response(body: &[u8]) -> Option<PendingCommand> {
     if body.len() > TAKE_RESPONSE_MAX_BYTES {
         return None;
     }
@@ -73,18 +73,9 @@ pub fn parse_take_response(body: &[u8], now: i64) -> Option<PendingCommand> {
         _ => return None,
     };
     let created_at = match value.get("created_at") {
-        Some(serde_json::Value::Number(n)) => {
-            if let Some(v) = n.as_i64() {
-                v
-            } else {
-                n.as_f64()? as i64
-            }
-        }
+        Some(serde_json::Value::Number(n)) => n.as_i64()?,
         _ => return None,
     };
-    if is_expired(created_at, now) {
-        return None;
-    }
     Some(PendingCommand {
         command,
         created_at,
@@ -231,7 +222,7 @@ mod tests {
             let raw = serde_json::json!({ "command": command.as_str(), "created_at": NOW });
             let body = serde_json::to_vec(&raw).unwrap();
             assert_eq!(
-                parse_take_response(&body, NOW),
+                parse_take_response(&body),
                 Some(PendingCommand {
                     command,
                     created_at: NOW
@@ -242,32 +233,37 @@ mod tests {
 
     #[test]
     fn parse_take_response_rejects_empty_and_broken() {
-        assert_eq!(parse_take_response(br#"{"command":null}"#, NOW), None);
-        assert_eq!(parse_take_response(b"{}", NOW), None);
-        assert_eq!(parse_take_response(b"not json", NOW), None);
-        assert_eq!(parse_take_response(b"", NOW), None);
-        assert_eq!(parse_take_response(br#"{"command":"wake"}"#, NOW), None);
+        assert_eq!(parse_take_response(br#"{"command":null}"#), None);
+        assert_eq!(parse_take_response(b"{}"), None);
+        assert_eq!(parse_take_response(b"not json"), None);
+        assert_eq!(parse_take_response(b""), None);
+        assert_eq!(parse_take_response(br#"{"command":"wake"}"#), None);
         assert_eq!(
-            parse_take_response(br#"{"command":"sleep","created_at":1700000000}"#, NOW),
+            parse_take_response(br#"{"command":"sleep","created_at":1700000000}"#),
             None
         );
         assert_eq!(
-            parse_take_response(br#"{"command":"WAKE","created_at":1700000000}"#, NOW),
+            parse_take_response(br#"{"command":"WAKE","created_at":1700000000}"#),
             None
         );
     }
 
     #[test]
-    fn parse_take_response_rejects_expired() {
-        let raw = serde_json::json!({ "command": "wake", "created_at": NOW });
-        let body = serde_json::to_vec(&raw).unwrap();
-        assert_eq!(parse_take_response(&body, NOW + COMMAND_TTL_SECS + 1), None);
+    fn parse_take_response_rejects_float_created_at() {
+        assert_eq!(
+            parse_take_response(br#"{"command":"reboot","created_at":1700000000.5}"#),
+            None
+        );
+        assert_eq!(
+            parse_take_response(br#"{"command":"wake","created_at":"1700000000"}"#),
+            None
+        );
     }
 
     #[test]
     fn parse_take_response_rejects_oversized() {
         let big = vec![b'x'; TAKE_RESPONSE_MAX_BYTES + 1];
-        assert_eq!(parse_take_response(&big, NOW), None);
+        assert_eq!(parse_take_response(&big), None);
     }
 
     #[test]
