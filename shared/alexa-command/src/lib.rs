@@ -37,6 +37,12 @@ pub const TAKE_PATH: &str = "/command";
 pub const TAKE_ALLOWED_SKEW_SECS: i64 = 60;
 pub const TAKE_POLL_INTERVAL_SECS: u64 = 30;
 pub const TAKE_RESPONSE_MAX_BYTES: usize = 1024;
+pub const WS_METHOD: &str = "GET";
+pub const WS_PATH: &str = "/ws";
+pub const WS_ALLOWED_SKEW_SECS: i64 = 60;
+pub const WS_PING_TEXT: &str = "ping";
+pub const WS_PONG_TEXT: &str = "pong";
+pub const PUSH_DO_NAME: &str = "m5stack";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingCommand {

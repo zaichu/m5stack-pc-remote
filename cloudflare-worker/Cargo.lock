@@ -176,6 +176,7 @@ dependencies = [
  "sha2",
  "time",
  "url",
+ "wasm-bindgen",
  "worker",
  "worker-macros",
  "x509-parser",

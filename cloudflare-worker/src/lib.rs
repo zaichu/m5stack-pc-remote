@@ -1,9 +1,16 @@
 #[cfg(target_arch = "wasm32")]
 use alexa_command::PUT_PATH;
-use alexa_command::{AlexaCommand, TAKE_METHOD, TAKE_PATH, bearer_matches};
+use alexa_command::{
+    AlexaCommand, PUSH_DO_NAME, TAKE_METHOD, TAKE_PATH, WS_ALLOWED_SKEW_SECS, WS_METHOD, WS_PATH,
+    bearer_matches,
+};
 
 pub const DB_BINDING: &str = "COMMANDS_DB";
+pub const DO_BINDING: &str = "PUSH_DO";
 pub const ALEXA_PATH: &str = "/alexa";
+pub const PUSH_PATH: &str = "/push";
+pub const PUSH_STATUS_PATH: &str = "/status";
+pub const NOT_CONNECTED_TEXT: &str = "PCリモコンにつながっていません。";
 pub const MAX_BODY_BYTES: usize = 256;
 pub const MAX_ALEXA_BODY_BYTES: usize = 8192;
 pub const ALEXA_TIMESTAMP_SKEW_SECS: i64 = 150;
@@ -17,6 +24,96 @@ pub const SQL_TAKE_PENDING: &str =
 pub const SQL_FIND_NONCE: &str = "SELECT 1 FROM seen_nonces WHERE nonce = ?1";
 pub const SQL_INSERT_NONCE: &str = "INSERT INTO seen_nonces (nonce, created_at) VALUES (?1, ?2)";
 pub const SQL_CLEANUP_NONCES: &str = "DELETE FROM seen_nonces WHERE created_at < ?1";
+
+pub const DO_NAME: &str = PUSH_DO_NAME;
+
+pub fn verify_ws_signature(
+    secret: &[u8],
+    timestamp: i64,
+    nonce: &str,
+    signature_hex: &str,
+) -> bool {
+    pc_remote_signing::verify_signature(
+        secret,
+        WS_METHOD,
+        WS_PATH,
+        timestamp,
+        nonce,
+        b"",
+        signature_hex,
+    )
+}
+
+pub fn parse_ws_query(query: &str) -> Option<(i64, String, String)> {
+    let mut timestamp = None;
+    let mut nonce = None;
+    let mut signature = None;
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "timestamp" => timestamp = value.trim().parse::<i64>().ok(),
+            "nonce" => nonce = Some(value.into_owned()),
+            "signature" => signature = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    match (timestamp, nonce, signature) {
+        (Some(timestamp), Some(nonce), Some(signature))
+            if !nonce.is_empty() && !signature.is_empty() =>
+        {
+            Some((timestamp, nonce, signature))
+        }
+        _ => None,
+    }
+}
+
+pub fn is_ws_auth_valid(
+    secret: &[u8],
+    timestamp: i64,
+    nonce: &str,
+    signature_hex: &str,
+    now: i64,
+) -> bool {
+    if now.abs_diff(timestamp) > WS_ALLOWED_SKEW_SECS.max(0).unsigned_abs() {
+        return false;
+    }
+    if !is_nonce_syntax_ok(nonce) {
+        return false;
+    }
+    verify_ws_signature(secret, timestamp, nonce, signature_hex)
+}
+
+pub fn push_message(command: AlexaCommand, created_at: i64) -> String {
+    serde_json::json!({ "command": command.as_str(), "created_at": created_at }).to_string()
+}
+
+pub const fn should_close_old(has_old: bool, authenticated: bool) -> bool {
+    has_old && authenticated
+}
+
+pub const fn ws_auto_response() -> (&'static str, &'static str) {
+    (alexa_command::WS_PING_TEXT, alexa_command::WS_PONG_TEXT)
+}
+
+pub fn not_connected_speech() -> AlexaSpeech {
+    AlexaSpeech {
+        text: NOT_CONNECTED_TEXT.to_string(),
+        reprompt: None,
+        pending: None,
+        end_session: true,
+    }
+}
+
+pub fn resolve_push_delivery(
+    planned: Option<AlexaCommand>,
+    delivered: bool,
+    speech: AlexaSpeech,
+) -> (bool, AlexaSpeech) {
+    match (planned, delivered) {
+        (None, _) => (false, speech),
+        (Some(_), true) => (true, speech),
+        (Some(_), false) => (false, not_connected_speech()),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutError {
@@ -369,11 +466,159 @@ mod entry {
     use super::*;
     use alexa_command::{COMMAND_TTL_SECS, is_timestamp_fresh};
     use worker::wasm_bindgen::JsValue;
-    use worker::{Context, Env, Fetch, Method, Request, Response, Result, Url, event};
+    use worker::{
+        Context, DurableObject, Env, Fetch, Method, Request, RequestInit, Response, Result, State,
+        Url, WebSocketPair, durable_object, event,
+    };
 
     const SKILL_SECRET_BINDING: &str = "ALEXA_WORKER_SECRET";
     const BRIDGE_SECRET_BINDING: &str = "BRIDGE_SHARED_SECRET";
     const SKILL_ID_BINDING: &str = "ALEXA_SKILL_ID";
+
+    #[durable_object]
+    pub struct PushHub {
+        state: State,
+        env: Env,
+    }
+
+    impl DurableObject for PushHub {
+        fn new(state: State, env: Env) -> Self {
+            if let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new(
+                alexa_command::WS_PING_TEXT,
+                alexa_command::WS_PONG_TEXT,
+            ) {
+                state.set_websocket_auto_response(&pair);
+            }
+            Self { state, env }
+        }
+
+        async fn fetch(&self, mut req: Request) -> Result<Response> {
+            let path = req.path();
+            match (req.method(), path.as_str()) {
+                (Method::Get, WS_PATH) => self.handle_ws(&req).await,
+                (Method::Post, PUSH_PATH) => self.handle_push(&mut req).await,
+                (Method::Get, PUSH_STATUS_PATH) => self.handle_status(),
+                _ => Response::error("not found", 404),
+            }
+        }
+
+        async fn websocket_message(
+            &self,
+            _ws: worker::WebSocket,
+            _message: worker::WebSocketIncomingMessage,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn websocket_close(
+            &self,
+            _ws: worker::WebSocket,
+            _code: usize,
+            _reason: String,
+            _was_clean: bool,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn websocket_error(
+            &self,
+            _ws: worker::WebSocket,
+            _error: worker::Error,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl PushHub {
+        async fn handle_ws(&self, req: &Request) -> Result<Response> {
+            let upgrade = req
+                .headers()
+                .get("upgrade")?
+                .map(|value| value.to_ascii_lowercase());
+            if upgrade.as_deref() != Some("websocket") {
+                return Response::error("bad request", 400);
+            }
+            let query = req.url()?.query().unwrap_or_default().to_string();
+            let (timestamp, nonce, signature) = match parse_ws_query(&query) {
+                Some(parts) => parts,
+                None => return Response::error("unauthorized", 401),
+            };
+            let secret = self.env.secret(BRIDGE_SECRET_BINDING)?.to_string();
+            if !is_ws_auth_valid(secret.as_bytes(), timestamp, &nonce, &signature, now_unix()) {
+                return Response::error("unauthorized", 401);
+            }
+            let key = format!("nonce:{nonce}");
+            let seen: Option<i64> = self.state.storage().get(&key).await?;
+            if seen.is_some() {
+                return Response::error("unauthorized", 401);
+            }
+            self.state.storage().put(&key, now_unix()).await?;
+            let old = self.state.get_websockets();
+            if should_close_old(!old.is_empty(), true) {
+                for ws in old {
+                    let _ = ws.close(Some(1000u16), Some("replaced"));
+                }
+            }
+            let pair = WebSocketPair::new()?;
+            self.state.accept_web_socket(&pair.server);
+            Response::from_websocket(pair.client)
+        }
+
+        async fn handle_push(&self, req: &mut Request) -> Result<Response> {
+            let body = req.text().await?;
+            let value: serde_json::Value = match serde_json::from_str(&body) {
+                Ok(value) => value,
+                Err(_) => return Response::error("bad request", 400),
+            };
+            let command = value
+                .get("command")
+                .and_then(|entry| entry.as_str())
+                .and_then(AlexaCommand::parse);
+            let created_at = value.get("created_at").and_then(|entry| entry.as_i64());
+            let (command, created_at) = match (command, created_at) {
+                (Some(command), Some(created_at)) => (command, created_at),
+                _ => return Response::error("bad request", 400),
+            };
+            let message = push_message(command, created_at);
+            let mut count = 0;
+            for ws in self.state.get_websockets() {
+                if ws.send_with_str(&message).is_ok() {
+                    count += 1;
+                }
+            }
+            Response::from_json(&serde_json::json!({ "delivered": count > 0, "count": count }))
+        }
+
+        fn handle_status(&self) -> Result<Response> {
+            let count = self.state.get_websockets().len();
+            Response::from_json(&serde_json::json!({ "connected": count > 0, "count": count }))
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PushResult {
+        delivered: bool,
+    }
+
+    async fn forward_to_push(env: &Env, command: AlexaCommand, created_at: i64) -> Result<bool> {
+        let stub = env
+            .durable_object(DO_BINDING)?
+            .id_from_name(DO_NAME)?
+            .get_stub()?;
+        let body = push_message(command, created_at);
+        let mut init = RequestInit::new();
+        init.with_method(Method::Post)
+            .with_body(Some(JsValue::from_str(&body)));
+        let req = Request::new_with_init("https://do/push", &init)?;
+        let mut res = stub.fetch_with_request(req).await?;
+        if res.status_code() != 200 {
+            return Ok(false);
+        }
+        match res.json::<PushResult>().await {
+            Ok(result) => Ok(result.delivered),
+            Err(_) => Ok(false),
+        }
+    }
 
     fn now_unix() -> i64 {
         (worker::Date::now().as_millis() / 1000) as i64
@@ -392,6 +637,13 @@ mod entry {
             (Method::Post, PUT_PATH) => handle_put(req, &env).await,
             (Method::Get, TAKE_PATH) => handle_take(&req, &env).await,
             (Method::Post, ALEXA_PATH) => handle_alexa(req, &env).await,
+            (Method::Get, WS_PATH) => {
+                env.durable_object(DO_BINDING)?
+                    .id_from_name(DO_NAME)?
+                    .get_stub()?
+                    .fetch_with_request(req)
+                    .await
+            }
             _ => Response::error("not found", 404),
         }
     }
@@ -412,14 +664,13 @@ mod entry {
             Ok(command) => command,
             Err(_) => return Response::error("bad request", 400),
         };
+        let now = now_unix();
         env.d1(DB_BINDING)?
             .prepare(SQL_UPSERT_PENDING)
-            .bind(&[
-                JsValue::from(command.as_str()),
-                JsValue::from(d1_int(now_unix())),
-            ])?
+            .bind(&[JsValue::from(command.as_str()), JsValue::from(d1_int(now))])?
             .run()
             .await?;
+        let _ = forward_to_push(&env, command, now).await;
         Response::from_json(&serde_json::json!({ "ok": true }))
     }
 
@@ -525,17 +776,24 @@ mod entry {
         if !verify_alexa_signature(&public_key, body.as_bytes(), &signature) {
             return Response::error("bad request", 400);
         }
-        let (store, speech) = plan_alexa(
+        let (planned, speech) = plan_alexa(
             &view.request_type,
             view.intent_name.as_deref(),
             view.session_pending.as_deref(),
         );
-        if let Some(command) = store {
-            env.d1(DB_BINDING)?
-                .prepare(SQL_UPSERT_PENDING)
-                .bind(&[JsValue::from(command.as_str()), JsValue::from(d1_int(now))])?
-                .run()
-                .await?;
+        let delivered = match planned {
+            None => false,
+            Some(command) => forward_to_push(&env, command, now).await.unwrap_or(false),
+        };
+        let (store_d1, speech) = resolve_push_delivery(planned, delivered, speech);
+        if store_d1 {
+            if let Some(command) = planned {
+                env.d1(DB_BINDING)?
+                    .prepare(SQL_UPSERT_PENDING)
+                    .bind(&[JsValue::from(command.as_str()), JsValue::from(d1_int(now))])?
+                    .run()
+                    .await?;
+            }
         }
         let json: serde_json::Value =
             serde_json::from_str(&alexa_response_json(&speech)).unwrap_or_default();
@@ -976,5 +1234,144 @@ mod tests {
         let cert = params.self_signed(&signer).unwrap();
         let der = cert.der().to_vec();
         assert_eq!(leaf_cert_rsa_public_key(&der, TIMESTAMP), None);
+    }
+
+    fn sign_ws(timestamp: i64, nonce: &str) -> String {
+        sign_request_result(SECRET, WS_METHOD, WS_PATH, timestamp, nonce, b"")
+            .expect("test HMAC initialization succeeds")
+    }
+
+    #[test]
+    fn ws_signature_binds_method_and_path() {
+        let signature = sign_ws(TIMESTAMP, NONCE);
+        assert!(verify_ws_signature(SECRET, TIMESTAMP, NONCE, &signature));
+        assert!(!verify_ws_signature(
+            b"wrong-secret-wrong-secret-wrong12",
+            TIMESTAMP,
+            NONCE,
+            &signature
+        ));
+        assert!(!verify_ws_signature(
+            SECRET,
+            TIMESTAMP,
+            "other-nonce",
+            &signature
+        ));
+        assert!(!verify_ws_signature(SECRET, TIMESTAMP, NONCE, "not-hex"));
+        assert!(!verify_take_signature(SECRET, TIMESTAMP, NONCE, &signature));
+        assert!(!verify_ws_signature(
+            SECRET,
+            TIMESTAMP,
+            NONCE,
+            &sign_take(TIMESTAMP, NONCE, b"")
+        ));
+    }
+
+    #[test]
+    fn ws_auth_rejects_bad_timestamp_nonce_and_signature() {
+        let signature = sign_ws(TIMESTAMP, NONCE);
+        assert!(is_ws_auth_valid(
+            SECRET, TIMESTAMP, NONCE, &signature, TIMESTAMP
+        ));
+        assert!(!is_ws_auth_valid(
+            SECRET,
+            TIMESTAMP - WS_ALLOWED_SKEW_SECS - 1,
+            NONCE,
+            &sign_ws(TIMESTAMP - WS_ALLOWED_SKEW_SECS - 1, NONCE),
+            TIMESTAMP
+        ));
+        assert!(!is_ws_auth_valid(
+            SECRET,
+            TIMESTAMP,
+            "bad nonce",
+            &signature,
+            TIMESTAMP
+        ));
+        assert!(!is_ws_auth_valid(
+            SECRET, TIMESTAMP, NONCE, "not-hex", TIMESTAMP
+        ));
+        assert!(!is_ws_auth_valid(
+            b"wrong-secret-wrong-secret-wrong12",
+            TIMESTAMP,
+            NONCE,
+            &signature,
+            TIMESTAMP
+        ));
+    }
+
+    #[test]
+    fn ws_query_parsing_reads_auth_parts() {
+        let signature = sign_ws(TIMESTAMP, NONCE);
+        let query = format!("timestamp={TIMESTAMP}&nonce={NONCE}&signature={signature}");
+        assert_eq!(
+            parse_ws_query(&query),
+            Some((TIMESTAMP, NONCE.to_string(), signature))
+        );
+        assert_eq!(parse_ws_query("timestamp=1&nonce=a"), None);
+        assert_eq!(parse_ws_query(""), None);
+        assert_eq!(parse_ws_query("timestamp=bad&nonce=a&signature=b"), None);
+    }
+
+    #[test]
+    fn push_message_round_trips_through_take_response() {
+        for command in AlexaCommand::ALL {
+            let raw = push_message(command, TIMESTAMP);
+            let pending = alexa_command::parse_take_response(raw.as_bytes())
+                .expect("push message keeps take shape");
+            assert_eq!(pending.command, command);
+            assert_eq!(pending.created_at, TIMESTAMP);
+        }
+    }
+
+    #[test]
+    fn old_connection_is_replaced_only_when_authenticated() {
+        assert!(should_close_old(true, true));
+        assert!(!should_close_old(true, false));
+        assert!(!should_close_old(false, true));
+        assert!(!should_close_old(false, false));
+    }
+
+    #[test]
+    fn not_connected_speech_reports_remote_state() {
+        let speech = not_connected_speech();
+        assert_eq!(speech.text, NOT_CONNECTED_TEXT);
+        assert!(speech.text.contains("つながっていません"));
+        assert!(speech.end_session);
+        assert_eq!(speech.pending, None);
+        assert_eq!(speech.reprompt, None);
+    }
+
+    #[test]
+    fn push_delivery_decides_store_and_reply() {
+        let (_, prompt) = plan_alexa("IntentRequest", Some("ShutdownIntent"), None);
+        let (store, speech) = resolve_push_delivery(None, false, prompt.clone());
+        assert!(!store);
+        assert_eq!(speech.text, prompt.text);
+
+        let (_, success) = plan_alexa("IntentRequest", Some("WakeIntent"), None);
+        let (store, speech) =
+            resolve_push_delivery(Some(AlexaCommand::Wake), true, success.clone());
+        assert!(store);
+        assert_eq!(speech.text, success.text);
+
+        let (store, speech) =
+            resolve_push_delivery(Some(AlexaCommand::Wake), false, success.clone());
+        assert!(!store);
+        assert_eq!(speech.text, NOT_CONNECTED_TEXT);
+        assert!(speech.end_session);
+
+        let (_, confirm) = plan_alexa("IntentRequest", Some("AMAZON.YesIntent"), Some("shutdown"));
+        let (store, speech) =
+            resolve_push_delivery(Some(AlexaCommand::Shutdown), false, confirm.clone());
+        assert!(!store);
+        assert_eq!(speech.text, NOT_CONNECTED_TEXT);
+    }
+
+    #[test]
+    fn auto_response_uses_ping_pong() {
+        assert_eq!(
+            ws_auto_response(),
+            (alexa_command::WS_PING_TEXT, alexa_command::WS_PONG_TEXT)
+        );
     }
 }
