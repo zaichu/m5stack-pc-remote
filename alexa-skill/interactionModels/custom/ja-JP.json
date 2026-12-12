@@ -1,0 +1,48 @@
+{
+  "interactionModel": {
+    "languageModel": {
+      "invocationName": "パソコンリモコン",
+      "intents": [
+        {
+          "name": "WakeIntent",
+          "slots": [],
+          "samples": [
+            "パソコンをつけて",
+            "パソコンを起動して",
+            "パソコンを起こして",
+            "起動して",
+            "パソコンつけて"
+          ]
+        },
+        {
+          "name": "ShutdownIntent",
+          "slots": [],
+          "samples": [
+            "パソコンを消して",
+            "パソコンをシャットダウンして",
+            "パソコンを終了して",
+            "シャットダウンして",
+            "パソコン消して"
+          ]
+        },
+        {
+          "name": "RebootIntent",
+          "slots": [],
+          "samples": [
+            "パソコンを再起動して",
+            "パソコンをリブートして",
+            "再起動して",
+            "パソコン再起動して"
+          ]
+        },
+        { "name": "AMAZON.CancelIntent", "samples": [] },
+        { "name": "AMAZON.FallbackIntent", "samples": [] },
+        { "name": "AMAZON.HelpIntent", "samples": [] },
+        { "name": "AMAZON.NoIntent", "samples": [] },
+        { "name": "AMAZON.StopIntent", "samples": [] },
+        { "name": "AMAZON.YesIntent", "samples": [] }
+      ],
+      "types": []
+    }
+  }
+}

@@ -231,4 +231,5 @@ Rust firmware buildはログを一度ローカル一時ファイルへ捕捉し�
 - [Phases](docs/phases.md)
 - [Security](docs/security.md)
 - [External Access Design](docs/external-access.md)
+- [Alexa Setup](docs/alexa.md)
 - [Cost Policy](docs/cost.md)

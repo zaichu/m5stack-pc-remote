@@ -1,0 +1,12 @@
+name = "m5stack-alexa-commands"
+main = "build/index.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "COMMANDS_DB"
+database_name = "m5stack-alexa-commands"
+database_id = "replace-with-d1-database-id"
+migrations_dir = "migrations"
+
+[build]
+command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"

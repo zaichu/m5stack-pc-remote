@@ -18,7 +18,7 @@ M5Stack Core2
 Windows PC
 ```
 
-自宅側でポート開放は不要です。m5stack-pc-bridgeの管理ポートもLAN内限定のままです。Cloudflare Worker、VPS、課金型キュー、課金型DBは使いません。
+自宅側でポート開放は不要です。m5stack-pc-bridgeの管理ポートもLAN内限定のままです。VPS、課金型キュー、課金型DBは使いません。Cloudflare WorkerはAlexa経路の任意機能(docs/alexa.md)でのみ使い、運用必須経路にはしません。Telegram経路は従来どおり動きます。
 
 ## なぜ中継が必要か
 
@@ -142,6 +142,8 @@ m5stack-pc-bridge側に同じbot tokenを置く条件付き許容については
 ### Cloudflare Worker / Durable Object
 
 初期の運用必須経路としては採用しません。2026-09-01時点でWorkersやDurable ObjectsにはFree planがありますが、無料枠やプラン条件に依存する設計は「コストゼロを絶対守る」という条件に対して弱いです。
+
+任意機能のAlexa経路では、Worker無料プランを命令の受け箱として使います(docs/alexa.md)。Telegram経路は従来どおり動き、Worker障害時はAlexa経路だけが失敗します。料金の根拠は [Cost Policy](cost.md) の「要レビュー」を参照してください。
 
 ### Tailscale
 

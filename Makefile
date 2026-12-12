@@ -11,7 +11,7 @@ install-hooks:
 # 持つ。shared/*へcrateを足したらこの変数へ1行足すだけで、fmt・clippy・test・
 # CIキャッシュ・抜け検査のすべてに反映される。firmware/はXtensa toolchainが要る
 # ため対象外。
-SHARED_CRATES := backlight battery battery-read calendar-update config-validation notify-stable ntp-sync online-state pc-remote-signing status-labels telegram-cursor toast-expiry wake-check
+SHARED_CRATES := alexa-command backlight battery battery-read calendar-update config-validation notify-stable ntp-sync online-state pc-remote-signing status-labels telegram-cursor toast-expiry wake-check
 
 fmt:
 	cargo fmt --manifest-path m5stack-pc-bridge/Cargo.toml
