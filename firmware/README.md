@@ -155,7 +155,7 @@ M5Stackの起動時はESP-IDF NVSの `m5remote` namespaceを先に読み、存�
 | `report_hour` | `daily_report_hour` | 任意（既定 -1、無効） | 定期レポートを送るローカル時刻(0-23、範囲外で無効) |
 | `tz_offset` | `timezone_offset_hours` | 任意（既定 0） | UTCからのローカル時刻のずれ(JSTなら9) |
 | `brightness` | `brightness` | 任意（既定 100） | 画面の明るさ(0〜100のパーセント) |
-| `alexa_url` | `alexa_worker_url` | 任意（既定 空、無効） | Alexa Workerの取り出し先URL |
+| `alexa_url` | `alexa_worker_url` | 任意（既定 空、無効） | Alexa WorkerのWebSocket接続先URL |
 
 この表は `scripts/config_keys.py` が `firmware/build.rs` と `src/app_config.rs` から
 導出する対応と機械的に突合される(`make config-key-check`、`make check`に含まれる)。

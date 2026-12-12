@@ -56,6 +56,7 @@ enum Screen {
 fn start_online_services(
     sntp: &mut Option<esp_idf_svc::sntp::EspSntp<'static>>,
     telegram_started: &mut bool,
+    alexa_started: &mut bool,
     power_lock: &telegram::PowerLock,
     operation_lock: &telegram::OperationLock,
     telegram_state: &Arc<Mutex<telegram::State>>,
@@ -90,6 +91,7 @@ fn start_online_services(
         actions,
         sntp,
         telegram_started,
+        alexa_started,
         power_lock,
         operation_lock,
         telegram_state,
@@ -109,6 +111,7 @@ fn apply_online_actions(
     actions: online_state::OnlineActions,
     sntp: &mut Option<esp_idf_svc::sntp::EspSntp<'static>>,
     telegram_started: &mut bool,
+    alexa_started: &mut bool,
     power_lock: &telegram::PowerLock,
     operation_lock: &telegram::OperationLock,
     telegram_state: &Arc<Mutex<telegram::State>>,
@@ -173,6 +176,24 @@ fn apply_online_actions(
             Err(e) => println!("telegram: failed to start polling thread: {e}"),
         }
     }
+
+    if !*alexa_started && crate::alexa::is_configured(app_config.as_ref()) {
+        let cfg = Arc::clone(app_config);
+        let st = Arc::clone(settings);
+        let pl = Arc::clone(power_lock);
+        let ol = operation_lock.clone();
+        let ww = wake_watch.clone();
+        match std::thread::Builder::new()
+            .stack_size(12 * 1024)
+            .spawn(move || crate::alexa::run(cfg, st, pl, ol, ww))
+        {
+            Ok(_) => {
+                *alexa_started = true;
+                println!("alexa: ws task started");
+            }
+            Err(e) => println!("alexa: failed to start ws thread: {e}"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,6 +211,7 @@ fn poll_wifi(
     status: &mut Status<'_>,
     sntp: &mut Option<esp_idf_svc::sntp::EspSntp<'static>>,
     telegram_started: &mut bool,
+    alexa_started: &mut bool,
     power_lock: &telegram::PowerLock,
     operation_lock: &telegram::OperationLock,
     telegram_state: &Arc<Mutex<telegram::State>>,
@@ -265,6 +287,7 @@ fn poll_wifi(
                 actions,
                 sntp,
                 telegram_started,
+                alexa_started,
                 power_lock,
                 operation_lock,
                 telegram_state,
@@ -999,6 +1022,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let telegram_state = Arc::new(Mutex::new(telegram::State::Disabled));
     let mut sntp: Option<esp_idf_svc::sntp::EspSntp<'static>> = None;
     let mut telegram_started = false;
+    let mut alexa_started = false;
     let mut notifier: Option<telegram::Notifier> = None;
     // Telegramのpollingスレッドと通知スレッドで共有するTLS直列化ロック。
     // mbedTLSは実質同時1本のため、両スレッドへ同じものを渡す(Issue #127)。
@@ -1056,6 +1080,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         start_online_services(
             &mut sntp,
             &mut telegram_started,
+            &mut alexa_started,
             &power_lock,
             &operation_lock,
             &telegram_state,
@@ -1116,6 +1141,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &mut status,
             &mut sntp,
             &mut telegram_started,
+            &mut alexa_started,
             &power_lock,
             &operation_lock,
             &telegram_state,

@@ -21,11 +21,11 @@
 
 これらは無料プラン条件や利用上限に依存するため、初期の運用必須経路にはしません。実験的に使う場合でも、課金が発生しないこと、無料枠超過時に失敗すること、支払い方法登録が不要または課金停止できることを事前確認します。
 
-- Cloudflare Workers(無料プラン)と D1(無料プラン)と Durable Objects(無料プラン、SQLite 版)を Alexa 経路に使う場合(docs/alexa.md)。
+- Cloudflare Workers(無料プラン)と Durable Objects(無料プラン、SQLite 版)を Alexa 経路に使う場合(docs/alexa.md)。
 
 無料プランは支払い方法の登録が要らず、上限を超えたリクエストやクエリは
 失敗するだけで課金されません(有料プランへの自動切替はありません)。
-Workers 無料枠は1日10万リクエスト、D1 無料枠は読み500万行/日・書き10万行/日です。
+Workers 無料枠は1日10万リクエストです。
 Durable Objects 無料枠は1日あたりリクエスト10万回・実行時間 13,000 GB-s、
 SQLite の行読み500万行・行書き10万行、保存 5GB です。
 無料プランで使えるのは SQLite 版(`new_sqlite_classes`)だけです。
@@ -33,10 +33,10 @@ SQLite の行読み500万行・行書き10万行、保存 5GB です。
 外向きの WebSocket メッセージと WebSocket の protocol ping は数えず、
 入ってくる WebSocket メッセージは 20 件で課金計算上の 1 リクエストになり、
 `setWebSocketAutoResponse` の応答は壁時計も進めず課金しません。
-M5Stack の取り出し間隔は上限に十分収まる値(30 秒間隔で1日あたり読み書きとも数千行)にし、
+M5Stack は WebSocket を1本張りっぱなしにし、切れたら 5 秒から倍々に伸ばして
+つなぎ直します(上限 60 秒)。
 上限到達時は Alexa 経路の操作が失敗するだけで、Telegram 経路や本体操作には影響しません。
 料金の根拠は https://developers.cloudflare.com/workers/platform/pricing/ と
-https://developers.cloudflare.com/d1/platform/pricing/ と
 https://developers.cloudflare.com/durable-objects/platform/pricing/ を参照してください。
 
 1日の想定量は次の通りです。M5Stack 1台が `GET /ws` で1本の WebSocket を張り、

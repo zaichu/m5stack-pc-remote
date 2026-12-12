@@ -10,7 +10,7 @@ Echo → アレクサのルーティン(自然な言い方) → カスタムス�
 ```
 
 Telegram 経由の操作は今のまま動きます。Alexa 経路は任意機能で、Worker が止まっても
-Telegram 経路と本体操作には影響しません。M5Stack 側の取り出し実装は #311 です。
+Telegram 経路と本体操作には影響しません。M5Stack 側の WebSocket 受け取り実装は #315 です。
 
 スキルの応答処理は Cloudflare Worker 内の Rust で動きます。
 Alexa-hosted は 2026-12-08 に新規作成が終了したため使いません。
@@ -43,13 +43,6 @@ AWS Lambda の自前ホスティングは支払い方法の登録が必要にな
 
 前提: Cloudflare アカウント(無料プラン)、Node.js、`wrangler`。
 
-D1 を作り、表示された id を `cloudflare-worker/wrangler.toml` の
-`database_id` へ入れます(この編集はコミットしません)。
-
-```bash
-wrangler d1 create m5stack-alexa-commands
-```
-
 秘密を登録します(値は画面に出さず、そのまま貼り付けます)。
 
 ```bash
@@ -59,15 +52,14 @@ wrangler secret put BRIDGE_SHARED_SECRET
 
 スキル ID(`ALEXA_SKILL_ID`)は手順 B でスキルを作った後に登録します。
 
-テーブルを作ってデプロイします。
+デプロイします。
 
 ```bash
-wrangler d1 migrations apply COMMANDS_DB --remote
 wrangler deploy
 ```
 
 表示された `https://m5stack-alexa-commands.<subdomain>.workers.dev` が
-スキルのエンドポイントと M5Stack の取り出し先(#311)になります。
+スキルのエンドポイントと M5Stack の WebSocket 接続先になります。
 
 動作確認は環境変数にだけ値を置いて行います。
 
@@ -136,20 +128,21 @@ Alexa 開発者コンソールで作ります。エンドポイントは手順 A
 
 ## Worker API 仕様(#311 向け)
 
-M5Stack の取り出し実装(#311)はこの仕様に従います。
+## Worker API 仕様
 
-- `POST /command`: 手動の命令登録です。
+M5Stack の WebSocket 受け取り(#315)はこの仕様に従います。
+
+- `POST /command`: 手動の命令送信です。
   `Authorization: Bearer <ALEXA_WORKER_SECRET>` が必須です。
   本文は `{"command":"wake" | "shutdown" | "reboot"}` のみです。
   成功は `{"ok":true}` を返します。
-  D1 へ保存した上で Durable Object へ best-effort で送ります。
-  つながっている M5Stack にはすぐ届き、つながっていなくても D1 に残るため
-  取り出しで拾えます。
+  Durable Object へ best-effort で送り、つながっている M5Stack にすぐ届きます。
+  つながっていないときは届かず、命令は残しません。
 - `POST /alexa`: スキルのエンドポイントです。Alexa からの呼び出しだけを受けます。
   `Signature` と `SignatureCertChainUrl` の検証(下記)を必ず通します。
   検証に失敗したら理由を出さず `bad request` (400) を返します。
   命令の確定時だけ Durable Object の `POST /push` 経由で
-  つながっている M5Stack へ送ります。D1 への保存はしません。
+  つながっている M5Stack へ送ります。保存はしません。
   M5Stack がつながっていないときは `PCリモコンにつながっていません` と答え、
   命令は残しません。確認の流れ(シャットダウン・再起動の「はい」)は今のままです。
 - `GET /ws`: M5Stack の WebSocket 接続先です。
@@ -166,35 +159,19 @@ M5Stack の取り出し実装(#311)はこの仕様に従います。
 - Durable Object: クラス `PushHub`、binding `PUSH_DO`、名前 `m5stack` の1つだけを使います。
   無料プランで使える SQLite 版(`new_sqlite_classes`、migration `v1`)です。
   Hibernation 中の待ち時間は課金・上限の対象になりません。
-- `GET /command`: M5Stack が命令を取り出す方式です。撤去までの間だけ残します。撤去は #315 で行います。
-  新しい M5Stack(#315)は取り出しを使わないため、
-  `POST /alexa` は D1 へ残しません。
-  ヘッダー `X-Timestamp` / `X-Nonce` / `X-Signature` で認証します。
-  canonical 文字列は `GET` / `/command` / timestamp / nonce / 空ボディの SHA-256 で、
-  `BRIDGE_SHARED_SECRET` で署名します。検証の中身は
-  `shared/pc-remote-signing` の流用です。timestamp の許容 skew は 60 秒で、
-  nonce の文字種と長さの規則は m5stack-pc-bridge と同じです。
-  認証失敗の応答本文は理由を出さず `unauthorized` だけを返します。
-- 保存は D1 の `pending_command` 1行です。取り出しは
-  `DELETE ... RETURNING` の1文で確定と削除を原子的に行います。
-  60 秒より古い命令は取り出し前に捨てます。壊れた値は捨てて空として扱います。
-- 取り出し成功の応答は `{"command":"wake","created_at":<unix秒>}` です。
-  命令が無いときは `{"command":null}` です。
-  M5Stack は応答の `(command, created_at)` を覚え、同じ値を二重実行しません。
-- nonce は `seen_nonces` で使い切り管理します。
-  再利用は `unauthorized` です。命令が無い取り出しでも記録し、
-  空応答の使い回しを塞ぎます。古い nonce は取り出しのついでに消します。
-- M5Stack の取り出し間隔は Workers 無料プラン(1日10万回)に十分収まる値にします。
-  30 秒間隔なら1日3千回弱です。firmware の `alexa_worker_url` に Worker の URL を入れ、
+- M5Stack の WebSocket は
+  `alexa_worker_url` を `https://` から `wss://` へ読み替えた `/ws` に張ります。
+  firmware の `alexa_worker_url` に Worker の URL を入れ、
   署名の鍵は `bridge_shared_secret` をそのまま使います。`alexa_worker_url` が空なら
-  取り出しは無効です。Worker に届かない・応答が壊れているときは
-  何もせず次の回に再試行し、Telegram 処理と画面更新は止めません。
+  WebSocket は無効です。切れたら 5 秒から倍々に伸ばしてつなぎ直し、上限は 60 秒です。
+  生存確認は 30 秒間隔の protocol ping で、切れても Telegram 処理と画面更新は止めません。
+  届いた `{"command","created_at"}` は `(command, created_at)` が前回と同じなら二重実行しません。
 
 Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本):
 
 1. `SignatureCertChainUrl` が `https://s3.amazonaws.com/echo.api/` 配下であること。
    取得元はこの許可リストで保証するため、証明書はリクエストのたびに取り直します。
-   D1 への保存はしません。
+   保存はしません。
 2. 先頭の証明書の有効期間内であること。SAN に `echo-api.amazon.com` が含まれること。鍵が RSA であること。
 3. `Signature-256` ヘッダーの RSA-SHA256 署名が本文と一致すること。
 4. 本文のスキル ID(`context.System.application.applicationId`)が
@@ -217,11 +194,11 @@ Development の個人利用に限定する判断です。
 - 認定ではエンドポイントのセキュリティ検証(署名・時刻・証明書の確認)が審査されます。
   本 Worker は `Signature-256` の署名・時刻・先頭証明書
   (有効期限・`echo-api.amazon.com` の SAN・RSA 鍵)・スキル ID を検証します。検証の中身は「Worker API 仕様」の通りです。
-- 公開前に Test タブの全発話とルーティンの再試行、D1 の上限到達時の挙動を確認します。
+- 公開前に Test タブの全発話とルーティンの再試行、無料枠の上限到達時の挙動を確認します。
 
 ## 料金
 
-Worker と D1 と Durable Objects は無料プランの範囲で使います。上限を超えたリクエストやクエリは
+Worker と Durable Objects は無料プランの範囲で使います。上限を超えたリクエストやクエリは
 失敗するだけで課金されません。Durable Objects 無料枠は1日あたり
 リクエスト10万回・実行時間 13,000 GB-s、SQLite の行読み500万行・行書き10万行、保存 5GB です。
 リクエストには HTTP・WebSocket メッセージ・alarm が含まれますが、
@@ -229,29 +206,23 @@ Worker と D1 と Durable Objects は無料プランの範囲で使います。�
 入ってくる WebSocket メッセージは 20 件で課金計算上の 1 リクエストになり、
 `setWebSocketAutoResponse` の応答は壁時計も進めず課金しません。
 1日の想定量は次の通りです。M5Stack 1台が `GET /ws` で1本の WebSocket を張り、
-切れたらつなぎ直します(1日数回程度)。生存確認は 30 秒間隔の `ping`→`pong` で
+切れたら 5 秒から倍々に伸ばしてつなぎ直します(上限 60 秒、1日数回程度)。生存確認は 30 秒間隔の `ping`→`pong` で
 1日2880回になりますが、`setWebSocketAutoResponse` が応答するため
 Durable Object を起こさず、壁時計もリクエスト数も消費しません。
 命令は個人利用で1日数回のため、Durable Object への HTTP(`POST /push`)と
 外向きメッセージは1日100回未満、実行時間は処理の瞬間だけで Hibernation 中は進みません。
 nonce の記録は接続ごとに数行で、保存 5GB に届きません。
 いずれも無料枠に十分収まります。詳しい根拠は [Cost Policy](cost.md) を参照してください。
-`POST /alexa` が D1 へ残さないため、
-#314 のデプロイから #315 の firmware 更新までは Alexa 経路が使えません(短い移行期間の想定です)。
-`POST /command` の手動登録と `GET /command` の取り出しは #315 の撤去まで残ります。
 
 ## トラブルシュート
 
 | 症状 | 見る場所 |
 | --- | --- |
 | `POST /command` が 401 | `ALEXA_WORKER_SECRET` が wrangler 側と手元の環境変数で一致しているか |
-| `GET /command` が 401 | M5Stack の時計(NTP)、nonce の使い回し、署名対象の path と空ボディ |
 | `GET /ws` が 401 | 時計(NTP)、nonce の使い回し、署名対象が `GET` / `/ws` / 空ボディか。クエリ名は `timestamp` / `nonce` / `signature` |
 | アレクサが「PCリモコンにつながっていません」と答える | M5Stack の WebSocket が切れている。直してからもう一度話しかけ、命令は残らないため再送が必要 |
-| いつも `{"command":null}` | 置いた命令が 60 秒以内か、D1 マイグレーションの適用済みか |
 | スキルが黙る・400が多い | エンドポイント URL の `/alexa`、対話モデルの Build 済みか、スキル ID の登録、証明書 URL の到達性 |
 | ルーティンが反応しない | 呼び出し名と対話モデルの Build 済みか、カスタム動作の文 |
-| D1 の上限エラー | 無料枠超過。取り出し間隔を伸ばすか、有料化せず失敗として扱う |
 
 ## やらないこと
 

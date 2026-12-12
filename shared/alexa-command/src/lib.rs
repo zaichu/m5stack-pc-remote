@@ -29,33 +29,23 @@ impl AlexaCommand {
     }
 }
 
-pub const COMMAND_TTL_SECS: i64 = 60;
 pub const PUT_METHOD: &str = "POST";
 pub const PUT_PATH: &str = "/command";
-pub const TAKE_METHOD: &str = "GET";
-pub const TAKE_PATH: &str = "/command";
-pub const TAKE_ALLOWED_SKEW_SECS: i64 = 60;
-pub const TAKE_POLL_INTERVAL_SECS: u64 = 30;
-pub const TAKE_RESPONSE_MAX_BYTES: usize = 1024;
 pub const WS_METHOD: &str = "GET";
 pub const WS_PATH: &str = "/ws";
 pub const WS_ALLOWED_SKEW_SECS: i64 = 60;
 pub const WS_PING_TEXT: &str = "ping";
 pub const WS_PONG_TEXT: &str = "pong";
 pub const PUSH_DO_NAME: &str = "m5stack";
+pub const PUSH_MAX_BYTES: usize = 1024;
+pub const WS_KEEPALIVE_SECS: u64 = 30;
+pub const WS_RECONNECT_INITIAL_SECS: u64 = 5;
+pub const WS_RECONNECT_MAX_SECS: u64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingCommand {
     pub command: AlexaCommand,
     pub created_at: i64,
-}
-
-pub const fn is_expired(created_at: i64, now: i64) -> bool {
-    now.saturating_sub(created_at) > COMMAND_TTL_SECS
-}
-
-pub fn is_timestamp_fresh(timestamp: i64, now: i64) -> bool {
-    now.abs_diff(timestamp) <= TAKE_ALLOWED_SKEW_SECS.max(0).unsigned_abs()
 }
 
 pub fn bearer_matches(provided: &str, expected: &str) -> bool {
@@ -69,8 +59,8 @@ pub fn bearer_matches(provided: &str, expected: &str) -> bool {
         == 0
 }
 
-pub fn parse_take_response(body: &[u8]) -> Option<PendingCommand> {
-    if body.len() > TAKE_RESPONSE_MAX_BYTES {
+pub fn parse_push_message(body: &[u8]) -> Option<PendingCommand> {
+    if body.len() > PUSH_MAX_BYTES {
         return None;
     }
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
@@ -92,31 +82,36 @@ pub fn should_execute(last: Option<PendingCommand>, next: PendingCommand) -> boo
     Some(next) != last
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MemoryQueue {
-    pending: Option<PendingCommand>,
-}
-
-impl MemoryQueue {
-    pub const fn put(&mut self, command: AlexaCommand, now: i64) {
-        self.pending = Some(PendingCommand {
-            command,
-            created_at: now,
-        });
-    }
-
-    pub fn take(&mut self, now: i64) -> Option<AlexaCommand> {
-        let pending = self.pending.take()?;
-        if is_expired(pending.created_at, now) {
-            None
+pub const fn next_reconnect_delay_secs(current_secs: u64) -> u64 {
+    if current_secs >= WS_RECONNECT_MAX_SECS {
+        WS_RECONNECT_MAX_SECS
+    } else {
+        let doubled = current_secs.saturating_mul(2);
+        if doubled > WS_RECONNECT_MAX_SECS {
+            WS_RECONNECT_MAX_SECS
         } else {
-            Some(pending.command)
+            doubled
         }
     }
+}
 
-    pub const fn is_empty(&self) -> bool {
-        self.pending.is_none()
+pub fn ws_url(base: &str, timestamp: i64, nonce: &str, signature: &str) -> Option<String> {
+    let trimmed = base.trim().trim_end_matches('/');
+    if trimmed.is_empty() || nonce.is_empty() || signature.is_empty() {
+        return None;
     }
+    let ws_base = if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if trimmed.starts_with("wss://") || trimmed.starts_with("ws://") {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{ws_base}{WS_PATH}?timestamp={timestamp}&nonce={nonce}&signature={signature}"
+    ))
 }
 
 #[cfg(test)]
@@ -137,64 +132,6 @@ mod tests {
         for unknown in ["", "sleep", "status", "WAKE", " wake", "wake ", "reboot\n"] {
             assert_eq!(AlexaCommand::parse(unknown), None, "{unknown:?}");
         }
-    }
-
-    #[test]
-    fn take_returns_command_only_once() {
-        let mut queue = MemoryQueue::default();
-        assert!(queue.is_empty());
-        queue.put(AlexaCommand::Wake, NOW);
-        assert!(!queue.is_empty());
-        assert_eq!(queue.take(NOW), Some(AlexaCommand::Wake));
-        assert!(queue.is_empty());
-        assert_eq!(queue.take(NOW), None);
-    }
-
-    #[test]
-    fn take_from_empty_returns_none() {
-        assert_eq!(MemoryQueue::default().take(NOW), None);
-    }
-
-    #[test]
-    fn take_within_ttl_returns_command() {
-        let mut queue = MemoryQueue::default();
-        queue.put(AlexaCommand::Shutdown, NOW);
-        assert_eq!(
-            queue.take(NOW + COMMAND_TTL_SECS),
-            Some(AlexaCommand::Shutdown)
-        );
-    }
-
-    #[test]
-    fn expired_command_is_discarded() {
-        let mut queue = MemoryQueue::default();
-        queue.put(AlexaCommand::Reboot, NOW);
-        assert_eq!(queue.take(NOW + COMMAND_TTL_SECS + 1), None);
-        assert!(queue.is_empty());
-        assert_eq!(queue.take(NOW + COMMAND_TTL_SECS + 1), None);
-    }
-
-    #[test]
-    fn future_created_at_is_not_expired() {
-        assert!(!is_expired(NOW + 10, NOW));
-    }
-
-    #[test]
-    fn latest_put_wins() {
-        let mut queue = MemoryQueue::default();
-        queue.put(AlexaCommand::Wake, NOW);
-        queue.put(AlexaCommand::Shutdown, NOW + 1);
-        assert_eq!(queue.take(NOW + 1), Some(AlexaCommand::Shutdown));
-        assert_eq!(queue.take(NOW + 1), None);
-    }
-
-    #[test]
-    fn timestamp_freshness_matches_allowed_skew() {
-        assert!(is_timestamp_fresh(NOW, NOW));
-        assert!(is_timestamp_fresh(NOW - TAKE_ALLOWED_SKEW_SECS, NOW));
-        assert!(is_timestamp_fresh(NOW + TAKE_ALLOWED_SKEW_SECS, NOW));
-        assert!(!is_timestamp_fresh(NOW - TAKE_ALLOWED_SKEW_SECS - 1, NOW));
-        assert!(!is_timestamp_fresh(NOW + TAKE_ALLOWED_SKEW_SECS + 1, NOW));
     }
 
     #[test]
@@ -223,12 +160,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_take_response_accepts_command_with_created_at() {
+    fn parse_push_message_accepts_command_with_created_at() {
         for command in AlexaCommand::ALL {
             let raw = serde_json::json!({ "command": command.as_str(), "created_at": NOW });
             let body = serde_json::to_vec(&raw).unwrap();
             assert_eq!(
-                parse_take_response(&body),
+                parse_push_message(&body),
                 Some(PendingCommand {
                     command,
                     created_at: NOW
@@ -238,38 +175,40 @@ mod tests {
     }
 
     #[test]
-    fn parse_take_response_rejects_empty_and_broken() {
-        assert_eq!(parse_take_response(br#"{"command":null}"#), None);
-        assert_eq!(parse_take_response(b"{}"), None);
-        assert_eq!(parse_take_response(b"not json"), None);
-        assert_eq!(parse_take_response(b""), None);
-        assert_eq!(parse_take_response(br#"{"command":"wake"}"#), None);
+    fn parse_push_message_rejects_empty_and_broken() {
+        assert_eq!(parse_push_message(br#"{"command":null}"#), None);
+        assert_eq!(parse_push_message(b"{}"), None);
+        assert_eq!(parse_push_message(b"not json"), None);
+        assert_eq!(parse_push_message(b""), None);
+        assert_eq!(parse_push_message(br#"{"command":"wake"}"#), None);
         assert_eq!(
-            parse_take_response(br#"{"command":"sleep","created_at":1700000000}"#),
+            parse_push_message(br#"{"command":"sleep","created_at":1700000000}"#),
             None
         );
         assert_eq!(
-            parse_take_response(br#"{"command":"WAKE","created_at":1700000000}"#),
-            None
-        );
-    }
-
-    #[test]
-    fn parse_take_response_rejects_float_created_at() {
-        assert_eq!(
-            parse_take_response(br#"{"command":"reboot","created_at":1700000000.5}"#),
-            None
-        );
-        assert_eq!(
-            parse_take_response(br#"{"command":"wake","created_at":"1700000000"}"#),
+            parse_push_message(br#"{"command":"WAKE","created_at":1700000000}"#),
             None
         );
     }
 
     #[test]
-    fn parse_take_response_rejects_oversized() {
-        let big = vec![b'x'; TAKE_RESPONSE_MAX_BYTES + 1];
-        assert_eq!(parse_take_response(&big), None);
+    fn parse_push_message_rejects_float_created_at() {
+        assert_eq!(
+            parse_push_message(br#"{"command":"reboot","created_at":1700000000.5}"#),
+            None
+        );
+        assert_eq!(
+            parse_push_message(br#"{"command":"wake","created_at":"1700000000"}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_push_message_rejects_oversized_and_keepalive() {
+        let big = vec![b'x'; PUSH_MAX_BYTES + 1];
+        assert_eq!(parse_push_message(&big), None);
+        assert_eq!(parse_push_message(WS_PING_TEXT.as_bytes()), None);
+        assert_eq!(parse_push_message(WS_PONG_TEXT.as_bytes()), None);
     }
 
     #[test]
@@ -294,5 +233,43 @@ mod tests {
             }),
             pending
         ));
+    }
+
+    #[test]
+    fn reconnect_delay_doubles_until_max() {
+        assert_eq!(
+            next_reconnect_delay_secs(WS_RECONNECT_INITIAL_SECS),
+            WS_RECONNECT_INITIAL_SECS * 2
+        );
+        assert_eq!(next_reconnect_delay_secs(20), 40);
+        assert_eq!(next_reconnect_delay_secs(40), WS_RECONNECT_MAX_SECS);
+        assert_eq!(
+            next_reconnect_delay_secs(WS_RECONNECT_MAX_SECS),
+            WS_RECONNECT_MAX_SECS
+        );
+        assert_eq!(next_reconnect_delay_secs(u64::MAX), WS_RECONNECT_MAX_SECS);
+    }
+
+    #[test]
+    fn ws_url_converts_https_to_wss_with_auth_query() {
+        let url = ws_url("https://example.workers.dev", NOW, "abc-123", "deadbeef").unwrap();
+        assert_eq!(
+            url,
+            "wss://example.workers.dev/ws?timestamp=1700000000&nonce=abc-123&signature=deadbeef"
+        );
+    }
+
+    #[test]
+    fn ws_url_rejects_bad_base_and_empty_auth() {
+        assert_eq!(ws_url("", NOW, "n", "s"), None);
+        assert_eq!(ws_url("ftp://example.dev", NOW, "n", "s"), None);
+        assert_eq!(ws_url("https://example.dev", NOW, "", "s"), None);
+        assert_eq!(ws_url("https://example.dev", NOW, "n", ""), None);
+    }
+
+    #[test]
+    fn ws_url_trims_slash_and_whitespace() {
+        let url = ws_url("  https://example.workers.dev/ ", NOW, "n", "s").unwrap();
+        assert!(url.starts_with("wss://example.workers.dev/ws?"));
     }
 }
