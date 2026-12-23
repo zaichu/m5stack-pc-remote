@@ -29,7 +29,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@1.100.0
         with:
-          targets: x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-gnu, wasm32-unknown-unknown
           components: rustfmt, clippy
 
       # Cargo依存のビルドキャッシュ。無しだと1行変更でも全依存を再コンパイルし

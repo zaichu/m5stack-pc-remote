@@ -51,7 +51,7 @@ mod tests {
             parse_put_body(br#"{"command":"wake","extra":1}"#),
             Err(PutError::InvalidJson)
         );
-        assert_eq!(parse_put_body(br#"{}"#), Err(PutError::InvalidJson));
+        assert_eq!(parse_put_body(br"{}"), Err(PutError::InvalidJson));
     }
 
     #[test]
