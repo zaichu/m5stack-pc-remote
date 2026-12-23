@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.100"
 publish = false
 
+[dependencies]
+notify-stable = { path = "../notify-stable" }
+
 [lints.cargo]
 unused_dependencies = "warn"
 
