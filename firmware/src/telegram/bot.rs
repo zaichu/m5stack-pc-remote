@@ -6,6 +6,9 @@ use embedded_svc::http::Method;
 use serde_json::{Value, json};
 
 use notify_stable::AlertThrottle;
+use online_state::{
+    STATUS_CB_REBOOT, STATUS_CB_REFRESH, STATUS_CB_SHUTDOWN, STATUS_CB_UNLOCK, STATUS_CB_WAKE,
+};
 use telegram_cursor::UpdateCursor;
 
 use crate::Shared;
@@ -82,11 +85,11 @@ impl Callback {
             Self::Decision { confirm: false, .. } => "cancel",
             Self::EditSetting(_) => "setedit",
             Self::SetLock(true) => "lock:on",
-            Self::SetLock(false) => "lock:off",
-            Self::Status(StatusAction::Refresh) => "status:refresh",
-            Self::Status(StatusAction::Wake) => "status:wake",
-            Self::Status(StatusAction::Reboot) => "status:reboot",
-            Self::Status(StatusAction::Shutdown) => "status:shutdown",
+            Self::SetLock(false) => STATUS_CB_UNLOCK,
+            Self::Status(StatusAction::Refresh) => STATUS_CB_REFRESH,
+            Self::Status(StatusAction::Wake) => STATUS_CB_WAKE,
+            Self::Status(StatusAction::Reboot) => STATUS_CB_REBOOT,
+            Self::Status(StatusAction::Shutdown) => STATUS_CB_SHUTDOWN,
         }
     }
 }
@@ -344,30 +347,28 @@ impl Client {
     fn send_settings_menu(&self, chat_id: i64) {
         let locked = self.operation_lock.is_locked();
         let (pc_ip_address, wol_port, brightness_percent) = self.settings.snapshot();
-        let text = format!(
+        let mut text = format!(
             "現在の設定\n\
              ・PC IPアドレス: {pc_ip_address}\n\
              ・WOLポート: {wol_port}\n\
              ・画面の明るさ: {brightness_percent}%\n\
-             ・操作ロック: {}\n\
-             \n変更したい項目のボタンを押してください。",
+             ・操作ロック: {}",
             if locked { "ロック中" } else { "解除中" }
         );
 
-        let mut rows: Vec<Value> = SettingKind::ALL
-            .into_iter()
-            .map(|kind| {
-                json!([{
+        let mut rows = Vec::new();
+        if locked {
+            rows.push(json!([{ "text": "ロックを解除", "callback_data": STATUS_CB_UNLOCK }]));
+        } else {
+            text.push_str("\n\n変更したい項目のボタンを押してください。");
+            for kind in SettingKind::ALL {
+                rows.push(json!([{
                     "text": format!("{}を変更", kind.label_ja()),
                     "callback_data": format!("setedit:{}", kind.slug()),
-                }])
-            })
-            .collect();
-        rows.push(if locked {
-            json!([{ "text": "ロックを解除", "callback_data": "lock:off" }])
-        } else {
-            json!([{ "text": "電源操作をロック", "callback_data": "lock:on" }])
-        });
+                }]));
+            }
+            rows.push(json!([{ "text": "電源操作をロック", "callback_data": "lock:on" }]));
+        }
 
         self.api
             .send_message_with_keyboard(chat_id, &text, &json!(rows));
@@ -648,17 +649,20 @@ impl Client {
             })
         }
 
+        match data {
+            "lock:on" => return Some(Callback::SetLock(true)),
+            STATUS_CB_UNLOCK => return Some(Callback::SetLock(false)),
+            STATUS_CB_REFRESH => return Some(Callback::Status(StatusAction::Refresh)),
+            STATUS_CB_WAKE => return Some(Callback::Status(StatusAction::Wake)),
+            STATUS_CB_REBOOT => return Some(Callback::Status(StatusAction::Reboot)),
+            STATUS_CB_SHUTDOWN => return Some(Callback::Status(StatusAction::Shutdown)),
+            _ => {}
+        }
         let parts: Vec<&str> = data.split(':').collect();
         match parts.as_slice() {
             ["confirm", target, nonce] if !nonce.is_empty() => decision(true, target, nonce),
             ["cancel", target, nonce] if !nonce.is_empty() => decision(false, target, nonce),
             ["setedit", slug] => Some(Callback::EditSetting(SettingKind::from_slug(slug)?)),
-            ["lock", "on"] => Some(Callback::SetLock(true)),
-            ["lock", "off"] => Some(Callback::SetLock(false)),
-            ["status", "refresh"] => Some(Callback::Status(StatusAction::Refresh)),
-            ["status", "wake"] => Some(Callback::Status(StatusAction::Wake)),
-            ["status", "reboot"] => Some(Callback::Status(StatusAction::Reboot)),
-            ["status", "shutdown"] => Some(Callback::Status(StatusAction::Shutdown)),
             _ => None,
         }
     }
@@ -739,9 +743,7 @@ impl Client {
         };
         println!("telegram: callback {}", parsed.log_label());
 
-        // ロック中はボタンからの実行も拒否する。ただし解除ボタンだけは通さないと
-        // ロックから戻れなくなる(`/unlock` がロック中でも通るのと同じ扱い)。
-        if self.operation_lock.is_locked() && !matches!(parsed, Callback::SetLock(false)) {
+        if self.operation_lock.is_locked() && !online_state::callback_allowed_while_locked(data) {
             self.api.answer_callback_query(&id, "操作はロック中です");
             return;
         }
@@ -927,6 +929,8 @@ impl Client {
     }
 
     fn poll_once(&mut self) -> Result<(), Box<dyn Error>> {
+        ensure_root_ca()?;
+
         // allowed_updatesはBot API側に前回値が残り続ける。省略すると、過去に
         // 誰かが別の値で呼んだ設定を引きずってcallback_queryが届かなくなり得るため、
         // 必要な種類を毎回明示する。値はJSON配列をpercent-encodeした固定文字列。
@@ -1006,12 +1010,6 @@ impl Client {
 
     /// 専用スレッドでlong pollingを継続する。
     pub fn run(mut self, state: &Mutex<State>) {
-        if let Err(e) = ensure_root_ca() {
-            println!("telegram: root CA install failed: {e}");
-            *lock_state(state) = State::Error;
-            return;
-        }
-
         // NTP同期を短時間だけ待つ。未同期でもpollingは開始し、電源操作の送信側で拒否する。
         net::wait_for_time_sync(net::NTP_SYNC_WAIT);
 

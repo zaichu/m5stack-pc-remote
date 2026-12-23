@@ -300,8 +300,12 @@ pub const STATUS_CB_REFRESH: &str = "status:refresh";
 pub const STATUS_CB_WAKE: &str = "status:wake";
 pub const STATUS_CB_REBOOT: &str = "status:reboot";
 pub const STATUS_CB_SHUTDOWN: &str = "status:shutdown";
-/// 設定メニューのロック解除と同じcallback。ロック中でも通る唯一のボタン。
+/// 設定メニューのロック解除と同じcallback。
 pub const STATUS_CB_UNLOCK: &str = "lock:off";
+
+pub fn callback_allowed_while_locked(data: &str) -> bool {
+    matches!(data, STATUS_CB_UNLOCK | STATUS_CB_REFRESH)
+}
 
 const REFRESH_ROW: &[StatusButton] = &[StatusButton {
     label: "↻ 最新の状態に更新",
@@ -557,6 +561,28 @@ mod status_text_tests {
             data(status(true, true, true)),
             vec![vec![STATUS_CB_UNLOCK], vec![STATUS_CB_REFRESH]]
         );
+    }
+
+    #[test]
+    fn locked_callbacks_accept_visible_buttons_and_reject_stale_actions() {
+        for button in status_buttons(PcControlStatus::Locked)
+            .into_iter()
+            .flatten()
+        {
+            assert!(super::callback_allowed_while_locked(button.data));
+        }
+        for data in [
+            STATUS_CB_WAKE,
+            STATUS_CB_REBOOT,
+            STATUS_CB_SHUTDOWN,
+            "setedit:brightness",
+            "confirm:shutdown:nonce",
+            "cancel:config:nonce",
+            "lock:on",
+            "status:unknown",
+        ] {
+            assert!(!super::callback_allowed_while_locked(data));
+        }
     }
 
     #[test]

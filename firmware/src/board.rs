@@ -72,6 +72,7 @@ where
     axp.set_ldo3_voltage(2000)?; // vibration motor
     axp.set_ldo3_on(false)?;
     apply_brightness(axp, brightness_percent)?;
+    set_backlight_on(axp, true)?;
 
     axp.set_gpio1_mode(axp192::GpioMode12::NmosOpenDrainOutput)?; // power LED
     axp.set_gpio1_output(false)?;
@@ -109,13 +110,10 @@ pub fn apply_brightness<I2C, E>(axp: &mut Axp192<I2C>, percent: u8) -> Result<()
 where
     I2C: embedded_hal::i2c::I2c<Error = E>,
 {
-    axp.set_dcdc3_voltage(config_validation::brightness_percent_to_dcdc3_mv(percent))?;
-    axp.set_dcdc3_on(true)?;
-    Ok(())
+    axp.set_dcdc3_voltage(config_validation::brightness_percent_to_dcdc3_mv(percent))
 }
 
 /// DCDC3のon/offだけを切り替える(Issue #168のスリープ機能用)。
-/// 電圧(=明るさ設定)は保持されるため `apply_brightness` で直前の明るさへ復帰する。
 /// LDO2は触らない(消灯中もタッチ復帰検出を生かすため)。
 pub fn set_backlight_on<I2C, E>(axp: &mut Axp192<I2C>, on: bool) -> Result<(), E>
 where

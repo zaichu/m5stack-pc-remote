@@ -77,6 +77,21 @@ impl AppConfig {
     /// 日付がずれ、定期レポートが意図しない時刻に出る)。
     /// 有効範囲の正本は config-validation crate(Issue #228)。
     fn clamp_ranges(&mut self) {
+        if !config_validation::is_valid_port(self.wol_port) {
+            self.wol_port = build_config::WOL_PORT;
+        }
+        if !config_validation::is_valid_port(self.bridge_port) {
+            self.bridge_port = build_config::BRIDGE_PORT;
+        }
+        if !config_validation::is_valid_telegram_timeout_secs(u64::from(
+            self.telegram_long_poll_timeout_seconds,
+        )) {
+            self.telegram_long_poll_timeout_seconds =
+                build_config::TELEGRAM_LONG_POLL_TIMEOUT_SECONDS;
+        }
+        if !config_validation::is_valid_telegram_timeout_secs(self.telegram_confirm_ttl_secs) {
+            self.telegram_confirm_ttl_secs = build_config::TELEGRAM_CONFIRM_TTL_SECS;
+        }
         if !config_validation::is_valid_timezone_offset_hours(self.timezone_offset_hours) {
             println!(
                 "timezone_offset_hours={} は範囲外({}〜{})です。0として扱います",
