@@ -1,0 +1,266 @@
+use crate::*;
+use alexa_command::{AlexaCommand, PUT_PATH, WS_PATH};
+use worker::wasm_bindgen::JsValue;
+use worker::{
+    Context, DurableObject, Env, Fetch, Method, Request, RequestInit, Response, Result, State, Url,
+    WebSocketPair, durable_object, event,
+};
+
+const SKILL_SECRET_BINDING: &str = "ALEXA_WORKER_SECRET";
+const BRIDGE_SECRET_BINDING: &str = "BRIDGE_SHARED_SECRET";
+const SKILL_ID_BINDING: &str = "ALEXA_SKILL_ID";
+
+#[durable_object]
+pub struct PushHub {
+    state: State,
+    env: Env,
+}
+
+impl DurableObject for PushHub {
+    fn new(state: State, env: Env) -> Self {
+        let (ping, pong) = ws_auto_response();
+        if let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new(ping, pong) {
+            state.set_websocket_auto_response(&pair);
+        }
+        Self { state, env }
+    }
+
+    async fn fetch(&self, mut req: Request) -> Result<Response> {
+        let path = req.path();
+        match (req.method(), path.as_str()) {
+            (Method::Get, WS_PATH) => self.handle_ws(&req).await,
+            (Method::Post, PUSH_PATH) => self.handle_push(&mut req).await,
+            _ => Response::error("not found", 404),
+        }
+    }
+
+    async fn websocket_message(
+        &self,
+        _ws: worker::WebSocket,
+        _message: worker::WebSocketIncomingMessage,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn websocket_close(
+        &self,
+        _ws: worker::WebSocket,
+        _code: usize,
+        _reason: String,
+        _was_clean: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    async fn websocket_error(&self, _ws: worker::WebSocket, _error: worker::Error) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl PushHub {
+    async fn handle_ws(&self, req: &Request) -> Result<Response> {
+        let upgrade = req
+            .headers()
+            .get("upgrade")?
+            .map(|value| value.to_ascii_lowercase());
+        if upgrade.as_deref() != Some("websocket") {
+            return Response::error("bad request", 400);
+        }
+        let query = req.url()?.query().unwrap_or_default().to_string();
+        let (timestamp, nonce, signature) = match parse_ws_query(&query) {
+            Some(parts) => parts,
+            None => return Response::error("unauthorized", 401),
+        };
+        let secret = self.env.secret(BRIDGE_SECRET_BINDING)?.to_string();
+        let signature_ok =
+            is_ws_auth_valid(secret.as_bytes(), timestamp, &nonce, &signature, now_unix());
+        let nonce_unused = if signature_ok {
+            let key = format!("nonce:{nonce}");
+            let seen: Option<i64> = self.state.storage().get(&key).await?;
+            if seen.is_some() {
+                false
+            } else {
+                self.state.storage().put(&key, now_unix()).await?;
+                true
+            }
+        } else {
+            false
+        };
+        match decide_ws_upgrade(
+            ws_authenticated(signature_ok, nonce_unused),
+            !self.state.get_websockets().is_empty(),
+        ) {
+            WsUpgrade::Reject => return Response::error("unauthorized", 401),
+            WsUpgrade::AcceptFresh => {}
+            WsUpgrade::AcceptReplace => {
+                for ws in self.state.get_websockets() {
+                    let _ = ws.close(Some(1000u16), Some("replaced"));
+                }
+            }
+        }
+        let pair = WebSocketPair::new()?;
+        self.state.accept_web_socket(&pair.server);
+        Response::from_websocket(pair.client)
+    }
+
+    async fn handle_push(&self, req: &mut Request) -> Result<Response> {
+        let body = req.text().await?;
+        let value: serde_json::Value = match serde_json::from_str(&body) {
+            Ok(value) => value,
+            Err(_) => return Response::error("bad request", 400),
+        };
+        let command = value
+            .get("command")
+            .and_then(|entry| entry.as_str())
+            .and_then(AlexaCommand::parse);
+        let created_at = value.get("created_at").and_then(|entry| entry.as_i64());
+        let (command, created_at) = match (command, created_at) {
+            (Some(command), Some(created_at)) => (command, created_at),
+            _ => return Response::error("bad request", 400),
+        };
+        let message = push_message(command, created_at);
+        let mut count = 0;
+        for ws in self.state.get_websockets() {
+            if ws.send_with_str(&message).is_ok() {
+                count += 1;
+            }
+        }
+        Response::from_json(&serde_json::json!({ "delivered": count > 0, "count": count }))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PushResult {
+    delivered: bool,
+}
+
+async fn forward_to_push(env: &Env, command: AlexaCommand, created_at: i64) -> Result<bool> {
+    let stub = env
+        .durable_object(DO_BINDING)?
+        .id_from_name(DO_NAME)?
+        .get_stub()?;
+    let body = push_message(command, created_at);
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_body(Some(JsValue::from_str(&body)));
+    let req = Request::new_with_init("https://do/push", &init)?;
+    let mut res = stub.fetch_with_request(req).await?;
+    if res.status_code() != 200 {
+        return Ok(false);
+    }
+    match res.json::<PushResult>().await {
+        Ok(result) => Ok(result.delivered),
+        Err(_) => Ok(false),
+    }
+}
+
+fn now_unix() -> i64 {
+    (worker::Date::now().as_millis() / 1000) as i64
+}
+
+#[event(fetch)]
+pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    let path = req.path();
+    match (req.method(), path.as_str()) {
+        (Method::Post, PUT_PATH) => handle_put(req, &env).await,
+        (Method::Post, ALEXA_PATH) => handle_alexa(req, &env).await,
+        (Method::Get, WS_PATH) => {
+            env.durable_object(DO_BINDING)?
+                .id_from_name(DO_NAME)?
+                .get_stub()?
+                .fetch_with_request(req)
+                .await
+        }
+        _ => Response::error("not found", 404),
+    }
+}
+
+async fn handle_put(mut req: Request, env: &Env) -> Result<Response> {
+    let secret = env.secret(SKILL_SECRET_BINDING)?.to_string();
+    let authorized = req
+        .headers()
+        .get("authorization")
+        .ok()
+        .flatten()
+        .is_some_and(|value| is_bearer_authorized(&value, &secret));
+    if !authorized {
+        return Response::error("unauthorized", 401);
+    }
+    let body = req.text().await?;
+    let command = match parse_put_body(body.as_bytes()) {
+        Ok(command) => command,
+        Err(_) => return Response::error("bad request", 400),
+    };
+    let now = now_unix();
+    let _ = forward_to_push(env, command, now).await;
+    Response::from_json(&serde_json::json!({ "ok": true }))
+}
+
+async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
+    let headers = req.headers();
+    let signature = headers
+        .get("signature-256")?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let cert_url = headers
+        .get("signaturecertchainurl")?
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let (signature, cert_url) = match (signature, cert_url) {
+        (Some(signature), Some(cert_url)) => (signature, cert_url),
+        _ => return Response::error("bad request", 400),
+    };
+    if !alexa_cert_url_ok(&cert_url) {
+        return Response::error("bad request", 400);
+    }
+    let body = req.text().await?;
+    if body.len() > MAX_ALEXA_BODY_BYTES {
+        return Response::error("bad request", 400);
+    }
+    let view = match parse_alexa_request(body.as_bytes()) {
+        Ok(view) => view,
+        Err(_) => return Response::error("bad request", 400),
+    };
+    let now = now_unix();
+    if !alexa_request_fresh(&view.timestamp, now) {
+        return Response::error("bad request", 400);
+    }
+    let skill_id = env.secret(SKILL_ID_BINDING)?.to_string();
+    if !is_skill_allowed(view.application_id.as_deref(), &skill_id) {
+        return Response::error("bad request", 400);
+    }
+    let Some(signature) = decode_alexa_signature(&signature) else {
+        return Response::error("bad request", 400);
+    };
+    let Some(leaf_der) = fetch_leaf_cert(&cert_url).await? else {
+        return Response::error("bad request", 400);
+    };
+    let Some(public_key) = leaf_cert_rsa_public_key(&leaf_der, now) else {
+        return Response::error("bad request", 400);
+    };
+    if !verify_alexa_signature(&public_key, body.as_bytes(), &signature) {
+        return Response::error("bad request", 400);
+    }
+    let (planned, speech) = plan_alexa(
+        &view.request_type,
+        view.intent_name.as_deref(),
+        view.session_pending.as_deref(),
+    );
+    let delivered = match planned {
+        None => false,
+        Some(command) => forward_to_push(env, command, now).await.unwrap_or(false),
+    };
+    let speech = decide_push_reply(planned, delivered, speech);
+    let json: serde_json::Value =
+        serde_json::from_str(&alexa_response_json(&speech)).unwrap_or_default();
+    Response::from_json(&json)
+}
+
+async fn fetch_leaf_cert(cert_url: &str) -> Result<Option<Vec<u8>>> {
+    let parsed = match Url::parse(cert_url) {
+        Ok(url) => url,
+        Err(_) => return Ok(None),
+    };
+    let text = Fetch::Url(parsed).send().await?.text().await?;
+    Ok(parse_leaf_pem(&text))
+}
