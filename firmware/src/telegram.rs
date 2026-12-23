@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::app_config::AppConfig;
 use crate::board::Battery;
+use crate::net;
+use crate::settings::RuntimeSettings;
 use crate::telegram_root_ca::TELEGRAM_ROOT_CA_PEM;
 
 pub(crate) mod api;
@@ -142,6 +144,28 @@ pub fn begin_wake_watch(wake_watch: &SharedWakeWatch, pc_online: bool) {
     // 読み取りのためのロックは取らず書き込みの1回だけにする。
     let (next, _) = wake_check::WakeWatch::idle().begin(pc_online);
     *lock_wake_watch(wake_watch) = next.waiting.then(Instant::now);
+}
+
+pub(crate) fn perform_wake(
+    pc_mac_address: &str,
+    settings: &RuntimeSettings,
+    power_lock: &PowerLock,
+    wake_watch: &SharedWakeWatch,
+) -> bool {
+    let guard = lock_power(power_lock);
+    if let Err(e) = net::send_wake_on_lan(pc_mac_address, settings.wol_port()) {
+        println!("WOL failed: {e}");
+        return false;
+    }
+    println!("WOL sent");
+    drop(guard);
+    // すでにオンなら待機しない。UI側の最新状態を持たないため、
+    // その場でSTATUS相当の疎通確認をする(最大 `STATUS_PROBE_TIMEOUT`。`/status` と同じ)。
+    // ロックの順序: powerは既に離し、wakeは `begin_wake_watch` 内で
+    // 短時間だけ握り、`send_message`(`HttpsLock`取得)の前には離す。
+    let online_now = net::check_pc_online(&settings.pc_status_addr(), net::STATUS_PROBE_TIMEOUT);
+    begin_wake_watch(wake_watch, online_now);
+    true
 }
 
 /// スリープ指示後のオフ通知の抑止状態(Issue #217)。スリープを指示した直後、

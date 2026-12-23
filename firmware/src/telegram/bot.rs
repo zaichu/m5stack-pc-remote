@@ -10,15 +10,15 @@ use telegram_cursor::UpdateCursor;
 
 use crate::Shared;
 use crate::app_config::AppConfig;
-use crate::bridge_client::{self, PowerAction, PowerActionLabel};
+use crate::bridge_client::{self, CommandOutcome, PowerAction, PowerActionLabel};
 use crate::net;
 use crate::settings::RuntimeSettings;
 
 use super::{
     ALLOWED_WHILE_LOCKED, Api, BACKOFF_MAX, BACKOFF_MIN, FIRMWARE_VERSION, OperationLock,
     PowerLock, SharedBattery, SharedSleepWatch, SharedWakeWatch, State, allowed_chat_id,
-    begin_sleep_watch, begin_wake_watch, ensure_root_ca, lock_battery, lock_https, lock_power,
-    lock_state,
+    begin_sleep_watch, ensure_root_ca, lock_battery, lock_https, lock_power, lock_state,
+    perform_wake,
 };
 
 mod confirmation;
@@ -432,36 +432,14 @@ impl Client {
         }
     }
 
-    fn perform_wake(&self) -> bool {
-        let guard = lock_power(&self.power_lock);
-        let wol_port = self.settings.wol_port();
-        let wol_ok = match net::send_wake_on_lan(&self.config.pc_mac_address, wol_port) {
-            Ok(()) => {
-                println!("WOL sent");
-                true
-            }
-            Err(e) => {
-                println!("WOL failed: {e}");
-                false
-            }
-        };
-        drop(guard);
-        if wol_ok {
-            // すでにオンなら待機しない。pollingスレッドはUI側の最新状態を
-            // 持たないため、その場でSTATUS相当の疎通確認をする
-            // (最大 `STATUS_PROBE_TIMEOUT`。`/status` と同じ)。
-            // ロックの順序: powerは既に離し、wakeは `begin_wake_watch` 内で
-            // 短時間だけ握り、`send_message`(`HttpsLock`取得)の前には離す。
-            let online_now =
-                net::check_pc_online(&self.settings.pc_status_addr(), net::STATUS_PROBE_TIMEOUT);
-            begin_wake_watch(&self.wake_watch, online_now);
-        }
-        wol_ok
-    }
-
     /// `/wake` と `/status` の起動ボタンの共通処理。
     fn do_wake(&mut self, chat_id: i64) {
-        let wol_ok = self.perform_wake();
+        let wol_ok = perform_wake(
+            &self.config.pc_mac_address,
+            &self.settings,
+            &self.power_lock,
+            &self.wake_watch,
+        );
         // 文言の正本は `wake_check::wake_request_text` /
         // `wake_check::wake_request_failed_text`(用語集に従いWOLを使わない)。
         let reply = if wol_ok {
@@ -547,7 +525,7 @@ impl Client {
         let _guard = lock_power(&self.power_lock);
         let pc_ip_address = self.settings.pc_ip_address();
         match bridge_client::send_command(action, self.config.as_ref(), &pc_ip_address) {
-            Ok(code) if bridge_client::is_accepted(code) => {
+            CommandOutcome::Accepted => {
                 // スリープ受理後はPCがTCP probeに応答しなくなり「オフ」に見える。
                 // UIループのSTATUS確認で「PCが停止しました。」が誤って飛ばないよう、
                 // 抑止を始める(オフになるのを待ってから、オンに戻るまで。
@@ -559,8 +537,8 @@ impl Client {
                 }
                 bridge_client::accepted_text(action)
             }
-            Ok(code) => bridge_client::rejected_text(action, code),
-            Err(e) => {
+            CommandOutcome::Rejected(code) => bridge_client::rejected_text(action, code),
+            CommandOutcome::Failed(e) => {
                 println!("bridge command failed: {e}");
                 bridge_client::failed_text(action)
             }

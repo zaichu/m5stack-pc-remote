@@ -119,11 +119,29 @@ pub(crate) fn request_signature(
     )
 }
 
-/// 署名済みの電源操作を送り、HTTPステータスコードを返す。2xxだけを受理扱いにする。
+pub enum CommandOutcome {
+    Accepted,
+    Rejected(u16),
+    Failed(Box<dyn Error>),
+}
+
+/// 署名済みの電源操作を送り、2xxだけを受理扱いにする。
 ///
 /// `pc_ip_address` はTelegram経由で実行時に変更できるため、`AppConfig` ではなく
 /// 呼び出し側(`settings::RuntimeSettings`)から都度渡してもらう。
 pub fn send_command(
+    action: PowerAction,
+    config: &AppConfig,
+    pc_ip_address: &str,
+) -> CommandOutcome {
+    match post_command(action, config, pc_ip_address) {
+        Ok(code) if is_accepted(code) => CommandOutcome::Accepted,
+        Ok(code) => CommandOutcome::Rejected(code),
+        Err(e) => CommandOutcome::Failed(e),
+    }
+}
+
+fn post_command(
     action: PowerAction,
     config: &AppConfig,
     pc_ip_address: &str,
@@ -171,7 +189,7 @@ pub fn send_command(
 }
 
 /// m5stack-pc-bridgeがコマンドを受理した場合にtrue。
-pub fn is_accepted(status: u16) -> bool {
+fn is_accepted(status: u16) -> bool {
     (200..300).contains(&status)
 }
 

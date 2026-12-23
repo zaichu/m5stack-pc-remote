@@ -75,14 +75,10 @@ impl OnlineServices {
         }
 
         if actions.start_alexa {
-            let cfg = Arc::clone(&shared.config);
-            let st = Arc::clone(&shared.settings);
-            let pl = Arc::clone(&shared.power_lock);
-            let ol = shared.operation_lock.clone();
-            let ww = shared.wake_watch.clone();
+            let shared = shared.clone();
             match std::thread::Builder::new()
                 .stack_size(12 * 1024)
-                .spawn(move || crate::alexa::run(&cfg, &st, &pl, &ol, &ww))
+                .spawn(move || alexa::run(&shared))
             {
                 Ok(_) => {
                     self.alexa_started = true;
