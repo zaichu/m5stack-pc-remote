@@ -117,30 +117,74 @@ impl AppConfig {
     /// keyを複数渡した場合は先に見つかったものを使う(2つ目以降は旧key名)。
     /// NVSのkeyは15文字までなので短縮名になっている。
     fn apply_nvs(&mut self, nvs: &EspNvs<NvsDefault>) {
-        replace(nvs, &["wifi_ssid"], &mut self.wifi_ssid);
-        replace(nvs, &["wifi_pass"], &mut self.wifi_password);
-        replace(nvs, &["pc_mac"], &mut self.pc_mac_address);
-        replace(nvs, &["wol_port"], &mut self.wol_port);
-        replace(nvs, &["status_port"], &mut self.pc_status_port);
-        replace(nvs, &["bridge_port", "agent_port"], &mut self.bridge_port);
+        replace(nvs, build_config::NVS_KEYS_WIFI_SSID, &mut self.wifi_ssid);
         replace(
             nvs,
-            &["bridge_secret", "agent_secret"],
+            build_config::NVS_KEYS_WIFI_PASSWORD,
+            &mut self.wifi_password,
+        );
+        replace(
+            nvs,
+            build_config::NVS_KEYS_PC_MAC_ADDRESS,
+            &mut self.pc_mac_address,
+        );
+        replace(nvs, build_config::NVS_KEYS_WOL_PORT, &mut self.wol_port);
+        replace(
+            nvs,
+            build_config::NVS_KEYS_PC_STATUS_PORT,
+            &mut self.pc_status_port,
+        );
+        replace(
+            nvs,
+            build_config::NVS_KEYS_BRIDGE_PORT,
+            &mut self.bridge_port,
+        );
+        replace(
+            nvs,
+            build_config::NVS_KEYS_BRIDGE_SHARED_SECRET,
             &mut self.bridge_shared_secret,
         );
-        replace(nvs, &["pc_ip"], &mut self.pc_ip_address);
-        replace(nvs, &["tg_token"], &mut self.telegram_bot_token);
-        replace(nvs, &["tg_user_id"], &mut self.telegram_allowed_user_id);
         replace(
             nvs,
-            &["tg_poll_secs"],
+            build_config::NVS_KEYS_PC_IP_ADDRESS,
+            &mut self.pc_ip_address,
+        );
+        replace(
+            nvs,
+            build_config::NVS_KEYS_TELEGRAM_BOT_TOKEN,
+            &mut self.telegram_bot_token,
+        );
+        replace(
+            nvs,
+            build_config::NVS_KEYS_TELEGRAM_ALLOWED_USER_ID,
+            &mut self.telegram_allowed_user_id,
+        );
+        replace(
+            nvs,
+            build_config::NVS_KEYS_TELEGRAM_LONG_POLL_TIMEOUT_SECONDS,
             &mut self.telegram_long_poll_timeout_seconds,
         );
-        replace(nvs, &["tg_ttl_secs"], &mut self.telegram_confirm_ttl_secs);
-        replace(nvs, &["report_hour"], &mut self.daily_report_hour);
-        replace(nvs, &["tz_offset"], &mut self.timezone_offset_hours);
-        replace(nvs, &["brightness"], &mut self.brightness);
-        replace(nvs, &["alexa_url"], &mut self.alexa_worker_url);
+        replace(
+            nvs,
+            build_config::NVS_KEYS_TELEGRAM_CONFIRM_TTL_SECS,
+            &mut self.telegram_confirm_ttl_secs,
+        );
+        replace(
+            nvs,
+            build_config::NVS_KEYS_DAILY_REPORT_HOUR,
+            &mut self.daily_report_hour,
+        );
+        replace(
+            nvs,
+            build_config::NVS_KEYS_TIMEZONE_OFFSET_HOURS,
+            &mut self.timezone_offset_hours,
+        );
+        replace(nvs, build_config::NVS_KEYS_BRIGHTNESS, &mut self.brightness);
+        replace(
+            nvs,
+            build_config::NVS_KEYS_ALEXA_WORKER_URL,
+            &mut self.alexa_worker_url,
+        );
     }
 }
 

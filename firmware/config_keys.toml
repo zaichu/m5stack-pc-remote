@@ -1,0 +1,101 @@
+[[keys]]
+toml_key = "wifi_ssid"
+const_name = "WIFI_SSID"
+nvs_keys = ["wifi_ssid"]
+
+[[keys]]
+toml_key = "wifi_password"
+const_name = "WIFI_PASSWORD"
+nvs_keys = ["wifi_pass"]
+
+[[keys]]
+toml_key = "pc_mac_address"
+const_name = "PC_MAC_ADDRESS"
+nvs_keys = ["pc_mac"]
+
+[[keys]]
+toml_key = "wol_port"
+const_name = "WOL_PORT"
+nvs_keys = ["wol_port"]
+int_ty = "U16"
+range = ["1", "u16::MAX as i64"]
+
+[[keys]]
+toml_key = "pc_status_port"
+const_name = "PC_STATUS_PORT"
+nvs_keys = ["status_port"]
+int_ty = "U16"
+default = 80
+
+[[keys]]
+toml_key = "bridge_port"
+alias = "agent_port"
+const_name = "BRIDGE_PORT"
+nvs_keys = ["bridge_port", "agent_port"]
+int_ty = "U16"
+range = ["1", "u16::MAX as i64"]
+
+[[keys]]
+toml_key = "bridge_shared_secret"
+alias = "agent_shared_secret"
+const_name = "BRIDGE_SHARED_SECRET"
+nvs_keys = ["bridge_secret", "agent_secret"]
+
+[[keys]]
+toml_key = "pc_ip_address"
+const_name = "PC_IP_ADDRESS"
+nvs_keys = ["pc_ip"]
+
+[[keys]]
+toml_key = "telegram_bot_token"
+const_name = "TELEGRAM_BOT_TOKEN"
+nvs_keys = ["tg_token"]
+
+[[keys]]
+toml_key = "telegram_allowed_user_id"
+const_name = "TELEGRAM_ALLOWED_USER_ID"
+nvs_keys = ["tg_user_id"]
+
+[[keys]]
+toml_key = "telegram_long_poll_timeout_seconds"
+const_name = "TELEGRAM_LONG_POLL_TIMEOUT_SECONDS"
+nvs_keys = ["tg_poll_secs"]
+int_ty = "U32"
+range = ["1", "i64::MAX"]
+
+[[keys]]
+toml_key = "telegram_confirm_ttl_secs"
+const_name = "TELEGRAM_CONFIRM_TTL_SECS"
+nvs_keys = ["tg_ttl_secs"]
+int_ty = "U64"
+range = ["1", "i64::MAX"]
+
+[[keys]]
+toml_key = "daily_report_hour"
+const_name = "DAILY_REPORT_HOUR"
+nvs_keys = ["report_hour"]
+int_ty = "I64"
+default = -1
+range = ["config_validation::DAILY_REPORT_DISABLED", "config_validation::DAILY_REPORT_HOUR_MAX"]
+
+[[keys]]
+toml_key = "timezone_offset_hours"
+const_name = "TIMEZONE_OFFSET_HOURS"
+nvs_keys = ["tz_offset"]
+int_ty = "I64"
+default = 0
+range = ["config_validation::TIMEZONE_OFFSET_MIN_HOURS", "config_validation::TIMEZONE_OFFSET_MAX_HOURS"]
+
+[[keys]]
+toml_key = "brightness"
+const_name = "BRIGHTNESS"
+nvs_keys = ["brightness"]
+int_ty = "U8"
+default = 100
+range = ["0", "config_validation::BRIGHTNESS_MAX_PERCENT as i64"]
+
+[[keys]]
+toml_key = "alexa_worker_url"
+const_name = "ALEXA_WORKER_URL"
+nvs_keys = ["alexa_url"]
+default = ""

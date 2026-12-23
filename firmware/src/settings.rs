@@ -13,14 +13,7 @@ use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_sys::EspError;
 
 use crate::app_config::{AppConfig, NAMESPACE};
-
-// `app_config.rs::apply_nvs` が読む短縮キーと同じものを使う。ここで書いた値は
-// 次回起動時 `AppConfig::load` がビルド時configより優先して読み直す。
-const NVS_KEY_PC_IP: &str = "pc_ip";
-const NVS_KEY_WOL_PORT: &str = "wol_port";
-// 既定値100(現状のDCDC3 2800mV相当)は `firmware/build.rs` が正本。NVSにも
-// ビルド時configにも無いときはそこへフォールバックする(既存ユーザーの後方互換)。
-const NVS_KEY_BRIGHTNESS: &str = "brightness";
+use crate::build_config;
 
 struct State {
     pc_ip_address: String,
@@ -93,21 +86,27 @@ impl RuntimeSettings {
 
     pub fn set_pc_ip_address(&self, value: String) -> Result<(), EspError> {
         let mut state = self.lock();
-        state.nvs.set_str(NVS_KEY_PC_IP, &value)?;
+        state
+            .nvs
+            .set_str(build_config::NVS_KEY_PC_IP_ADDRESS, &value)?;
         state.pc_ip_address = value;
         Ok(())
     }
 
     pub fn set_wol_port(&self, value: u16) -> Result<(), EspError> {
         let mut state = self.lock();
-        state.nvs.set_str(NVS_KEY_WOL_PORT, &value.to_string())?;
+        state
+            .nvs
+            .set_str(build_config::NVS_KEY_WOL_PORT, &value.to_string())?;
         state.wol_port = value;
         Ok(())
     }
 
     pub fn set_brightness_percent(&self, value: u8) -> Result<(), EspError> {
         let mut state = self.lock();
-        state.nvs.set_str(NVS_KEY_BRIGHTNESS, &value.to_string())?;
+        state
+            .nvs
+            .set_str(build_config::NVS_KEY_BRIGHTNESS, &value.to_string())?;
         state.brightness_percent = value;
         Ok(())
     }
