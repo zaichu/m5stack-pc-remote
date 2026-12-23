@@ -231,6 +231,7 @@ fn handle_message(shared: &Shared, last: &mut Option<alexa_command::PendingComma
 
 #[cfg(target_os = "espidf")]
 fn execute(shared: &Shared, pending: alexa_command::PendingCommand) {
+    let guard = lock_power(&shared.power_lock);
     if shared.operation_lock.is_locked() {
         println!("alexa: locked, skipping");
         return;
@@ -240,18 +241,17 @@ fn execute(shared: &Shared, pending: alexa_command::PendingCommand) {
             perform_wake(
                 &shared.config.pc_mac_address,
                 &shared.settings,
-                &shared.power_lock,
+                guard,
                 &shared.wake_watch,
             );
         }
-        alexa_command::AlexaCommand::Shutdown => run_bridge(shared, PowerAction::Shutdown),
-        alexa_command::AlexaCommand::Reboot => run_bridge(shared, PowerAction::Reboot),
+        alexa_command::AlexaCommand::Shutdown => run_bridge(shared, PowerAction::Shutdown, guard),
+        alexa_command::AlexaCommand::Reboot => run_bridge(shared, PowerAction::Reboot, guard),
     }
 }
 
 #[cfg(target_os = "espidf")]
-fn run_bridge(shared: &Shared, action: PowerAction) {
-    let _guard = lock_power(&shared.power_lock);
+fn run_bridge(shared: &Shared, action: PowerAction, _guard: std::sync::MutexGuard<'_, ()>) {
     let pc_ip_address = shared.settings.pc_ip_address();
     match bridge_client::send_command(action, &shared.config, &pc_ip_address) {
         CommandOutcome::Accepted => {

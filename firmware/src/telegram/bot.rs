@@ -437,7 +437,7 @@ impl Client {
         let wol_ok = perform_wake(
             &self.config.pc_mac_address,
             &self.settings,
-            &self.power_lock,
+            lock_power(&self.power_lock),
             &self.wake_watch,
         );
         // 文言の正本は `wake_check::wake_request_text` /
