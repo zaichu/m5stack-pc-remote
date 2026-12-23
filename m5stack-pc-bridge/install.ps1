@@ -96,6 +96,12 @@ M5Stackとの対応が壊れます(復旧にはM5StackのUSB再書き込みが�
     Write-Host "shared_secret を暗号論的乱数(64文字)で新規生成しました。firmware/config.toml の bridge_shared_secret を同じ値に必ず合わせてください。"
 }
 
+$portText = & $ExePath --print-bind-port --config $ConfigPath
+[uint16]$port = 0
+if ($LASTEXITCODE -ne 0 -or $portText -isnot [string] -or -not [uint16]::TryParse($portText, [ref]$port) -or $port -eq 0) {
+    throw "bridge の待受ポートを取得できません。設定ファイルを確認してください。"
+}
+
 # 旧版(Task Schedulerで常駐)からの移行: 同じポートを両方が使おうとすると起動に失敗するため、
 # 新しいServiceを登録する前に旧タスクを止めて消しておく。
 $legacyTaskName = "M5StackPcRemoteAgent"
@@ -164,12 +170,6 @@ if (Test-Path $installedConfigPath) {
     icacls $installedConfigPath /reset | Out-Null
 }
 Copy-Item -Path $ConfigPath -Destination $installedConfigPath -Force
-
-$configContent = Get-Content $ConfigPath -Raw
-$port = "18080"
-if ($configContent -match 'bind\s*=\s*"[^:]+:(\d+)"') {
-    $port = $Matches[1]
-}
 
 $firewallRuleName = "m5stack-pc-bridge inbound $port"
 if (-not (Get-NetFirewallRule -DisplayName $firewallRuleName -ErrorAction SilentlyContinue)) {

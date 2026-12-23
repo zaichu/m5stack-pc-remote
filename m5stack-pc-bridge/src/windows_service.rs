@@ -28,9 +28,6 @@ pub fn run() -> anyhow::Result<()> {
         Err(windows_service::Error::Winapi(io_err))
             if io_err.raw_os_error() == Some(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT) =>
         {
-            eprintln!(
-                "Service Control Managerからの起動ではないため、foregroundで実行します(動作確認用)。"
-            );
             run_foreground()
         }
         Err(e) => Err(anyhow::anyhow!("failed to start service dispatcher: {e}")),
@@ -40,8 +37,12 @@ pub fn run() -> anyhow::Result<()> {
 fn run_foreground() -> anyhow::Result<()> {
     // foreground 実行では `--config` / `M5STACK_PC_BRIDGE_CONFIG` を解釈する。
     // `std::env::args()` はSCMが `service_main` へ渡す引数とは別物なので混同しないこと。
-    let args = crate::Cli::parse();
-    let config = crate::load_config(args.config_path())?;
+    let Some(config) = crate::Cli::parse().foreground_config()? else {
+        return Ok(());
+    };
+    eprintln!(
+        "Service Control Managerからの起動ではないため、foregroundで実行します(動作確認用)。"
+    );
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(server::serve(config))
 }

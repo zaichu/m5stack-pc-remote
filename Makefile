@@ -1,4 +1,4 @@
-.PHONY: install install-hooks fmt fmt-check clippy test pytest-scripts print-shared-crates print-workspaces crate-list-check firmware-version-check agent-windows-build agent-check \
+.PHONY: install install-hooks fmt fmt-check clippy test test-telegram-confirmation pytest-scripts print-shared-crates print-workspaces crate-list-check firmware-version-check agent-windows-build agent-check \
 	firmware-build firmware-rust-src-fix firmware-nvs-image firmware-package ota-readiness-check \
 	config-key-check agent-roles-check docs-consistency-check pr-issue-link-check secret-path-check secret-scan shell-syntax-check diff-check check git-pre-commit git-pre-push
 
@@ -40,7 +40,7 @@ clippy:
 		cargo clippy --manifest-path shared/$$c/Cargo.toml --all-targets -- -D warnings || exit 1; \
 	done
 
-test:
+test: test-telegram-confirmation
 	cargo test --manifest-path m5stack-pc-bridge/Cargo.toml
 	cargo test --manifest-path cloudflare-worker/Cargo.toml
 	# shared/*はfirmwareとbridgeが参照するpath依存crateで、bridge側の
@@ -48,6 +48,13 @@ test:
 	for c in $(SHARED_CRATES); do \
 		cargo test --manifest-path shared/$$c/Cargo.toml || exit 1; \
 	done
+
+# pub(super) のスコープを保つため、ホスト用のテストでも子モジュールとして読み込む。
+test-telegram-confirmation:
+	@mkdir -p target
+	printf '%s\n' '#[path = "firmware/src/telegram/bot/confirmation.rs"] mod confirmation;' | \
+		rustc --edition=2024 --test - -o target/telegram-confirmation-tests
+	./target/telegram-confirmation-tests
 
 pytest-scripts:
 	@if python3 -m pytest --version >/dev/null 2>&1; then \

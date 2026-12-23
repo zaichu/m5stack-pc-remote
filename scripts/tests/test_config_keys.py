@@ -1,5 +1,8 @@
 import csv
 import importlib.util
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -128,6 +131,39 @@ def test_load_config_prefers_current_toml_key_over_legacy(tmp_path):
     data = provision.load_config(path, config_keys.derive_mappings())
     assert data["bridge_port"] == 18080
     assert data["bridge_shared_secret"] == "test-secret"
+
+
+@pytest.mark.parametrize(
+    ("current", "expected_key"),
+    [
+        ("", "agent_shared_secret"),
+        ("bridge_shared_secret = 'dummy-value'", "bridge_shared_secret"),
+        ("bridge_shared_secret = ''", None),
+        ("bridge_shared_secret = 123", None),
+    ],
+)
+def test_ota_secret_key_precedence(tmp_path, current, expected_key):
+    for directory in ("scripts", "firmware", "m5stack-pc-bridge"):
+        (tmp_path / directory).mkdir()
+    script = tmp_path / "scripts/check-ota-readiness.sh"
+    shutil.copy(SCRIPTS_DIR / script.name, script)
+    (tmp_path / "firmware/config.toml").write_text(
+        f"{current}\nagent_shared_secret = 'dummy-value'\n"
+    )
+    (tmp_path / "m5stack-pc-bridge/config.toml").write_text("shared_secret = 'dummy-value'\n")
+    result = subprocess.run(
+        ["bash", str(script)],
+        env={**os.environ, "OTA_BRIDGE_URL": "offline://test", "OTA_BRIDGE_DIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    assert "dummy-value" not in result.stdout + result.stderr
+    secret_check = result.stdout.splitlines()[0]
+    if expected_key is None:
+        assert secret_check.startswith("[FAIL]")
+    else:
+        assert secret_check.startswith("[OK]")
+        assert expected_key in secret_check
 
 
 def test_write_csv_skips_missing_optional_keys_and_writes_legacy_nvs_keys(tmp_path):
