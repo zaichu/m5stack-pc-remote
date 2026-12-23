@@ -62,8 +62,9 @@ enum LoopAction {
     Proceed,
 }
 
-/// UIループの状態と、UIループ・Telegram・Alexaの各スレッドで共有する部品。
-struct App<'d> {
+/// UIループ・Telegram・Alexaの各スレッドで共有する部品。
+#[derive(Clone)]
+struct Shared {
     config: Arc<AppConfig>,
     /// Telegramから実行時に変更できる設定値(pc_ip_address/wol_port/brightness)。
     /// AppConfigは起動時の読み取り専用スナップショットのまま残す。
@@ -80,14 +81,19 @@ struct App<'d> {
     /// UIループが読んだ最新のバッテリー状態をpollingスレッドと共有する。
     /// I2Cドライバ自体は共有せず、読み取り結果の値だけを渡す(Issue #153)。
     /// 初期値はNoneで、最初の読み取りが終わるまでの `/status` は「不明」と出す。
-    battery_shared: telegram::SharedBattery,
+    battery: telegram::SharedBattery,
     /// 起動指示後の待機開始時刻。画面ボタンからはUIループ、`/wake` からは
     /// pollingスレッドが書き、UIループのSTATUS確認で読む(Issue #182)。
     /// 初期値はNone(待機なし)。
-    wake_watch_shared: telegram::SharedWakeWatch,
+    wake_watch: telegram::SharedWakeWatch,
     /// スリープ指示後のオフ通知の抑止状態。`/sleep` 受理でpollingスレッドが書き、
     /// UIループのSTATUS確認で読む(Issue #217)。初期値は抑止なし。
-    sleep_watch_shared: telegram::SharedSleepWatch,
+    sleep_watch: telegram::SharedSleepWatch,
+}
+
+/// UIループの状態。
+struct App<'d> {
+    shared: Shared,
     display: board::Core2Display<'d>,
     status: Status<'static>,
     toast_text: Option<String>,
@@ -148,15 +154,17 @@ impl<'d> App<'d> {
             clock_minute: current_clock_minute(&app_config),
             status_target_text: settings.pc_status_addr(),
             applied_brightness: settings.brightness_percent(),
-            config: app_config,
-            settings,
-            power_lock: Arc::new(Mutex::new(())),
-            operation_lock: telegram::OperationLock::default(),
-            telegram_state: Arc::new(Mutex::new(telegram::State::Disabled)),
-            https_lock: Arc::new(Mutex::new(())),
-            battery_shared: Arc::new(Mutex::new(None)),
-            wake_watch_shared: Arc::new(Mutex::new(None)),
-            sleep_watch_shared: Arc::new(Mutex::new(wake_check::SleepWatch::idle())),
+            shared: Shared {
+                config: app_config,
+                settings,
+                power_lock: Arc::new(Mutex::new(())),
+                operation_lock: telegram::OperationLock::default(),
+                telegram_state: Arc::new(Mutex::new(telegram::State::Disabled)),
+                https_lock: Arc::new(Mutex::new(())),
+                battery: Arc::new(Mutex::new(None)),
+                wake_watch: Arc::new(Mutex::new(None)),
+                sleep_watch: Arc::new(Mutex::new(wake_check::SleepWatch::idle())),
+            },
             display,
             status: Status {
                 wifi_connected: false,
@@ -263,8 +271,8 @@ impl<'d> App<'d> {
                 println!("Wi-Fi never connected; retrying");
                 match net::Wifi::connect_retry(
                     nvs_partition.clone(),
-                    &self.config.wifi_ssid,
-                    &self.config.wifi_password,
+                    &self.shared.config.wifi_ssid,
+                    &self.shared.config.wifi_password,
                 ) {
                     Ok(w) => {
                         println!("Wi-Fi connected");
@@ -283,13 +291,13 @@ impl<'d> App<'d> {
                 // Calendar滞在中もヘッダー(Wi-Fiランプ等)が破綻しないよう追随する。
                 self.refresh_current_screen()?;
             }
-            online_services.start_if_connected(now_connected, self);
+            online_services.start_if_connected(now_connected, &self.shared);
         }
         Ok(())
     }
 
     fn sync_telegram_indicator(&mut self) -> Result<(), Box<dyn Error>> {
-        let now_telegram = match *telegram::lock_state(&self.telegram_state) {
+        let now_telegram = match *telegram::lock_state(&self.shared.telegram_state) {
             telegram::State::Disabled => TelegramState::Disabled,
             telegram::State::Polling => TelegramState::Polling,
             telegram::State::Error => TelegramState::Error,
@@ -325,7 +333,7 @@ impl<'d> App<'d> {
                 }
                 // pollingスレッドはI2Cを持たないため、読み取り結果の値を共有する。
                 // 変化の有無に関わらず毎回書く。1秒に1回のMutex獲得は無視できる。
-                *telegram::lock_battery(&self.battery_shared) = now_battery;
+                *telegram::lock_battery(&self.shared.battery) = now_battery;
                 // 表示に使う値が変わったときだけ描き直す。毎回描くとちらつく。
                 // 判定式はhostテスト済みの `battery::needs_redraw` を使う。
                 // 描き直しはヘッダー帯だけ(`redraw_header`)にし、全画面clearは
@@ -371,7 +379,7 @@ impl<'d> App<'d> {
         if self.status.wifi_connected && self.status_at.elapsed() >= STATUS_INTERVAL {
             self.status_at = Instant::now();
             let previous_online = self.status.pc_online;
-            let addr_text = self.settings.pc_status_addr();
+            let addr_text = self.shared.settings.pc_status_addr();
             if addr_text != self.status_target_text {
                 self.status_target_text = addr_text;
                 // 実行時の変更はIPv4検証済みのためparseのみ。DNSは引かない。
@@ -434,7 +442,7 @@ impl<'d> App<'d> {
         // 送り、安定通知側を既済に進める(10秒後の通知と二重にしない)。
         // **ガードを `match *lock(..)` の対象に置いたまま取り直さない。**
         // `match` が終わるまで解放されず自己デッドロックする(Issue #182)。
-        let started = telegram::wake_watch_started(&self.wake_watch_shared);
+        let started = telegram::wake_watch_started(&self.shared.wake_watch);
         let wake_notice = match started {
             None => None,
             Some(started_at) => {
@@ -442,7 +450,7 @@ impl<'d> App<'d> {
                 let (next, notice) =
                     wake_check::WakeWatch { waiting: true }.poll(now_online, elapsed_secs);
                 if !next.waiting {
-                    telegram::clear_wake_watch(&self.wake_watch_shared);
+                    telegram::clear_wake_watch(&self.shared.wake_watch);
                 }
                 notice.map(|notice| (notice, elapsed_secs))
             }
@@ -474,7 +482,7 @@ impl<'d> App<'d> {
         // 同じオンを送らない(上の `wake_succeeded` 判定で既済化済み)。
         // **ガードは `poll_sleep_watch` の中で一度だけ取り、その中で
         // `poll`→書き戻しまで行う。**
-        let suppress_off = telegram::poll_sleep_watch(&self.sleep_watch_shared, now_online);
+        let suppress_off = telegram::poll_sleep_watch(&self.shared.sleep_watch, now_online);
         let (next_stable, should_notify) =
             self.stable_notify
                 .poll(now_online, wake_succeeded, suppress_off);
@@ -488,7 +496,7 @@ impl<'d> App<'d> {
 
     fn sync_lock_indicator(&mut self) -> Result<(), Box<dyn Error>> {
         // ロック状態はTelegramスレッド側から変わるので、画面表示へ反映する。
-        let now_locked = self.operation_lock.is_locked();
+        let now_locked = self.shared.operation_lock.is_locked();
         if now_locked != self.status.locked {
             self.status.locked = now_locked;
             // Calendar滞在中もLOCK表示とボタンの有効・無効表示を追随させる。
@@ -502,7 +510,7 @@ impl<'d> App<'d> {
         // NVSと共有メモリまで更新するため、I2Cを持つUIループが変化を見てDCDC3へ
         // 適用する。変化時のみI2Cを触り、通常時はMutex取得1回だけで済ませる。
         // 値はパーセントでありsecretではないためログへ出してよい。
-        let now_brightness = self.settings.brightness_percent();
+        let now_brightness = self.shared.settings.brightness_percent();
         if now_brightness != self.applied_brightness {
             match board::apply_brightness(axp, now_brightness) {
                 Ok(()) => {
@@ -588,7 +596,7 @@ impl<'d> App<'d> {
             }
             Screen::Confirm(_) => ui::OK_BUTTON.contains(x, y),
         };
-        if power_button_tapped && self.operation_lock.is_locked() {
+        if power_button_tapped && self.shared.operation_lock.is_locked() {
             self.reject_locked()?;
             return Ok(LoopAction::Continue);
         }
@@ -609,25 +617,25 @@ impl<'d> App<'d> {
     ) -> Result<LoopAction, Box<dyn Error>> {
         if ui::WAKE_BUTTON.contains(x, y) {
             println!("WAKE tapped at x={x} y={y}");
-            let power_lock = Arc::clone(&self.power_lock);
+            let power_lock = Arc::clone(&self.shared.power_lock);
             let _guard = telegram::lock_power(&power_lock);
             // status.lockedはループ先頭で読んだ値なので、判定から
             // ここまでの間にTelegramの/lockが通っている可能性がある。
             // 実行直前に共有状態を直接見る。
-            if self.operation_lock.is_locked() {
+            if self.shared.operation_lock.is_locked() {
                 self.reject_locked()?;
                 return Ok(LoopAction::Continue);
             }
             self.show_toast(toast_expiry::SENDING_TEXT.to_string());
             self.refresh_current_screen()?;
             let (toast, report) = match net::send_wake_on_lan(
-                &self.config.pc_mac_address,
-                self.settings.wol_port(),
+                &self.shared.config.pc_mac_address,
+                self.shared.settings.wol_port(),
             ) {
                 Ok(()) => {
                     println!("WOL sent");
                     // 画面のトーストはASCIIフォントのため英語のまま。
-                    telegram::begin_wake_watch(&self.wake_watch_shared, self.status.pc_online);
+                    telegram::begin_wake_watch(&self.shared.wake_watch, self.status.pc_online);
                     ("Magic packet sent", wake_check::wake_request_text())
                 }
                 Err(e) => {
@@ -678,38 +686,41 @@ impl<'d> App<'d> {
             self.refresh_main()?;
         } else if ui::OK_BUTTON.contains(x, y) {
             println!("{} confirmed", action.slug());
-            let power_lock = Arc::clone(&self.power_lock);
+            let power_lock = Arc::clone(&self.shared.power_lock);
             let _guard = telegram::lock_power(&power_lock);
             // WAKEと同じ理由で、実行直前にロックを再確認する。
-            if self.operation_lock.is_locked() {
+            if self.shared.operation_lock.is_locked() {
                 self.reject_locked()?;
                 return Ok(LoopAction::Continue);
             }
-            let pc_ip_address = self.settings.pc_ip_address();
+            let pc_ip_address = self.shared.settings.pc_ip_address();
             self.screen = Screen::Main;
             self.show_toast(toast_expiry::SENDING_TEXT.to_string());
             self.refresh_main()?;
-            let (toast, report) =
-                match bridge_client::send_command(action, self.config.as_ref(), &pc_ip_address) {
-                    Ok(code) if bridge_client::is_accepted(code) => (
-                        "Command accepted".to_string(),
-                        bridge_client::accepted_text(action),
-                    ),
-                    Ok(code) => (
-                        format!("Command rejected ({code})"),
-                        bridge_client::rejected_text(action, code),
-                    ),
-                    Err(e) => {
-                        println!("bridge command failed: {e}");
-                        (
-                            toast_expiry::send_failed_text(toast_expiry::is_bridge_unreachable(
-                                &e.to_string(),
-                            ))
-                            .to_string(),
-                            bridge_client::failed_text(action),
-                        )
-                    }
-                };
+            let (toast, report) = match bridge_client::send_command(
+                action,
+                self.shared.config.as_ref(),
+                &pc_ip_address,
+            ) {
+                Ok(code) if bridge_client::is_accepted(code) => (
+                    "Command accepted".to_string(),
+                    bridge_client::accepted_text(action),
+                ),
+                Ok(code) => (
+                    format!("Command rejected ({code})"),
+                    bridge_client::rejected_text(action, code),
+                ),
+                Err(e) => {
+                    println!("bridge command failed: {e}");
+                    (
+                        toast_expiry::send_failed_text(toast_expiry::is_bridge_unreachable(
+                            &e.to_string(),
+                        ))
+                        .to_string(),
+                        bridge_client::failed_text(action),
+                    )
+                }
+            };
             notify_panel_action(notifier, &report);
             self.show_toast(toast);
             self.screen = Screen::Main;
@@ -731,10 +742,10 @@ impl<'d> App<'d> {
         // 秒単位の描画や余計なちらつきを避ける。消灯中はスキップし、復帰時の
         // 再描画で最新表示へ戻す。Calendar滞在中は走らせない(Issue #173)。
         if self.backlight_on && matches!(self.screen, Screen::Main) {
-            let now_minute = current_clock_minute(&self.config);
+            let now_minute = current_clock_minute(&self.shared.config);
             if now_minute != self.clock_minute {
                 self.clock_minute = now_minute;
-                ui::redraw_clock(&mut self.display, &current_clock(&self.config))?;
+                ui::redraw_clock(&mut self.display, &current_clock(&self.shared.config))?;
             }
         }
         Ok(())
@@ -746,7 +757,8 @@ impl<'d> App<'d> {
         // スキップし、復帰時の再描画に任せる。未同期->同期の遷移(None->Some)でも
         // 1回描き直し、`NO CLOCK` から当月グリッドへ切り替える。
         if self.backlight_on && matches!(self.screen, Screen::Calendar) {
-            let now_day = ui::calendar_date(now_unix_secs(), self.config.timezone_offset_hours);
+            let now_day =
+                ui::calendar_date(now_unix_secs(), self.shared.config.timezone_offset_hours);
             if calendar_update::needs_redraw(self.calendar_day, now_day) {
                 self.refresh_calendar()?;
             }
@@ -773,7 +785,7 @@ impl<'d> App<'d> {
         refresh_main(
             &mut self.display,
             &with_toast(&self.status, self.toast_text.as_deref()),
-            &self.config,
+            &self.shared.config,
             &mut self.clock_minute,
         )
     }
@@ -783,7 +795,7 @@ impl<'d> App<'d> {
     /// 同期した瞬間の遷移も検出できるようにする。
     fn refresh_calendar(&mut self) -> Result<(), Box<dyn Error>> {
         let unix = now_unix_secs();
-        let tz_offset_hours = self.config.timezone_offset_hours;
+        let tz_offset_hours = self.shared.config.timezone_offset_hours;
         self.calendar_day = ui::calendar_date(unix, tz_offset_hours);
         ui::draw_calendar(
             &mut self.display,
@@ -857,12 +869,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             toast: Some("connecting Wi-Fi..."),
             ..app.status
         },
-        &app.config,
+        &app.shared.config,
         &mut app.clock_minute,
     )?;
 
     let mut online_services = OnlineServices::default();
-    if !telegram::is_configured(app.config.as_ref()) {
+    if !telegram::is_configured(app.shared.config.as_ref()) {
         println!("telegram: disabled (token or user id is a placeholder)");
     }
 
@@ -871,8 +883,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut wifi = match net::Wifi::connect(
         peripherals.modem,
         nvs_partition.clone(),
-        &app.config.wifi_ssid,
-        &app.config.wifi_password,
+        &app.shared.config.wifi_ssid,
+        &app.shared.config.wifi_password,
     ) {
         Ok(wifi) => {
             println!("Wi-Fi connected");
@@ -892,7 +904,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .collect()
     };
     app.status_dns_tried = app.status.wifi_connected;
-    online_services.start_if_connected(app.status.wifi_connected, &app);
+    online_services.start_if_connected(app.status.wifi_connected, &app.shared);
 
     app.refresh_main()?;
 

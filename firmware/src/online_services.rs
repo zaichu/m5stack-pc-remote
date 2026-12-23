@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use online_state::{OnlineEvent, OnlineState, Services};
 
-use crate::{App, alexa, net, telegram};
+use crate::{Shared, alexa, net, telegram};
 
 #[derive(Default)]
 pub(crate) struct OnlineServices {
@@ -13,7 +13,7 @@ pub(crate) struct OnlineServices {
 }
 
 impl OnlineServices {
-    pub(crate) fn start_if_connected(&mut self, connected: bool, app: &App<'_>) {
+    pub(crate) fn start_if_connected(&mut self, connected: bool, shared: &Shared) {
         if !connected {
             return;
         }
@@ -25,8 +25,8 @@ impl OnlineServices {
         })
         .transition(
             OnlineEvent::WifiConnected,
-            telegram::is_configured(app.config.as_ref()),
-            alexa::is_configured(app.config.as_ref()),
+            telegram::is_configured(shared.config.as_ref()),
+            alexa::is_configured(shared.config.as_ref()),
         );
 
         if actions.start_sntp {
@@ -44,15 +44,15 @@ impl OnlineServices {
         if actions.start_notifier {
             // PC状態変化などをUIループから送るための送信専用スレッド。
             self.notifier = telegram::start_notifier(
-                Arc::clone(&app.config),
-                Arc::clone(&app.settings),
-                app.https_lock.clone(),
+                Arc::clone(&shared.config),
+                Arc::clone(&shared.settings),
+                shared.https_lock.clone(),
             );
         }
 
         if actions.start_telegram {
-            let client = telegram::Client::new(app);
-            let state_handle = Arc::clone(&app.telegram_state);
+            let client = telegram::Client::new(shared);
+            let state_handle = Arc::clone(&shared.telegram_state);
             // long pollingでUIやSTATUS更新を止めないよう、Telegramは専用スレッドで動かす。
             match std::thread::Builder::new()
                 .stack_size(12 * 1024)
@@ -75,11 +75,11 @@ impl OnlineServices {
         }
 
         if actions.start_alexa {
-            let cfg = Arc::clone(&app.config);
-            let st = Arc::clone(&app.settings);
-            let pl = Arc::clone(&app.power_lock);
-            let ol = app.operation_lock.clone();
-            let ww = app.wake_watch_shared.clone();
+            let cfg = Arc::clone(&shared.config);
+            let st = Arc::clone(&shared.settings);
+            let pl = Arc::clone(&shared.power_lock);
+            let ol = shared.operation_lock.clone();
+            let ww = shared.wake_watch.clone();
             match std::thread::Builder::new()
                 .stack_size(12 * 1024)
                 .spawn(move || crate::alexa::run(&cfg, &st, &pl, &ol, &ww))

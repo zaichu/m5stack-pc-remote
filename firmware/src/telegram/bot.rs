@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use notify_stable::AlertThrottle;
 use telegram_cursor::UpdateCursor;
 
-use crate::App;
+use crate::Shared;
 use crate::app_config::AppConfig;
 use crate::bridge_client::{self, PowerAction, PowerActionLabel};
 use crate::net;
@@ -240,22 +240,22 @@ pub struct Client {
     unauthorized_alerts: AlertThrottle,
 }
 impl Client {
-    pub fn new(app: &App<'_>) -> Self {
+    pub fn new(shared: &Shared) -> Self {
         Self {
             cursor: UpdateCursor::new(),
             pending: Confirmation::default(),
             pending_input: None,
-            power_lock: Arc::clone(&app.power_lock),
-            operation_lock: app.operation_lock.clone(),
+            power_lock: Arc::clone(&shared.power_lock),
+            operation_lock: shared.operation_lock.clone(),
             api: Api {
-                config: Arc::clone(&app.config),
-                https: app.https_lock.clone(),
+                config: Arc::clone(&shared.config),
+                https: shared.https_lock.clone(),
             },
-            config: Arc::clone(&app.config),
-            settings: Arc::clone(&app.settings),
-            battery: app.battery_shared.clone(),
-            wake_watch: app.wake_watch_shared.clone(),
-            sleep_watch: app.sleep_watch_shared.clone(),
+            config: Arc::clone(&shared.config),
+            settings: Arc::clone(&shared.settings),
+            battery: shared.battery.clone(),
+            wake_watch: shared.wake_watch.clone(),
+            sleep_watch: shared.sleep_watch.clone(),
             // 抑制ポリシー(閾値・間隔)はbridgeと共有する。
             unauthorized_alerts: AlertThrottle::default(),
         }
