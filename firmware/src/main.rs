@@ -3,6 +3,7 @@ mod app_config;
 mod board;
 mod bridge_client;
 mod net;
+mod online_services;
 mod ota;
 mod settings;
 mod telegram;
@@ -27,6 +28,7 @@ use app_config::AppConfig;
 use backlight::{Action as BacklightAction, SLEEP_TIMEOUT};
 use board::{DISPLAY_HEIGHT, DISPLAY_WIDTH, DisplayPins};
 use bridge_client::PowerAction;
+use online_services::OnlineServices;
 use settings::RuntimeSettings;
 use ui::{Status, TelegramState};
 
@@ -47,155 +49,6 @@ enum Screen {
     Confirm(PowerAction),
 }
 
-/// Wi-Fi接続後にだけ意味があるサービス(SNTPとTelegram poller)を開始する。
-/// 再接続時に何度呼んでもよい。NTP同期は待たない(UIループを止めない。
-/// 未同期の時計は電源操作側が拒否する)。
-/// 何を始めるかの判定は副作用のない `online_state::OnlineState::transition` に寄せ、
-/// ここでは開始の実行だけを行う。
-#[allow(clippy::too_many_arguments)]
-fn start_online_services(
-    sntp: &mut Option<esp_idf_svc::sntp::EspSntp<'static>>,
-    telegram_started: &mut bool,
-    alexa_started: &mut bool,
-    power_lock: &telegram::PowerLock,
-    operation_lock: &telegram::OperationLock,
-    telegram_state: &Arc<Mutex<telegram::State>>,
-    notifier: &mut Option<telegram::Notifier>,
-    app_config: &Arc<AppConfig>,
-    settings: &Arc<RuntimeSettings>,
-    // Telegramのpollingスレッドと通知スレッドで共有するTLS直列化ロック
-    // (Issue #127。mbedTLSは実質同時1本のため、両スレッドで同じものを渡す)。
-    https_lock: &telegram::HttpsLock,
-    // UIループが読んだ最新のバッテリー状態。pollingスレッドはI2Cを持たないため、
-    // 読み取り結果の値だけを共有する(Issue #153。`telegram_state` と同じ方式)。
-    battery: &telegram::SharedBattery,
-    // 起動指示後の待機開始時刻。画面ボタンからの指示はUIループ、`/wake` からの
-    // 指示はpollingスレッドで書き、UIループのSTATUS確認で読む(Issue #182)。
-    wake_watch: &telegram::SharedWakeWatch,
-    // スリープ指示後のオフ通知の抑止状態。`/sleep` 受理でpollingスレッドが書き、
-    // UIループのSTATUS確認で読む(Issue #217)。オフになるのを待ってから、
-    // オフ確認後はオンに戻るまで抑止する。
-    sleep_watch: &telegram::SharedSleepWatch,
-) {
-    let (_, actions) = online_state::OnlineState::from_parts(
-        true,
-        sntp.is_some(),
-        notifier.is_some(),
-        *telegram_started,
-    )
-    .transition(
-        online_state::OnlineEvent::WifiConnected,
-        telegram::is_configured(app_config.as_ref()),
-    );
-    apply_online_actions(
-        actions,
-        sntp,
-        telegram_started,
-        alexa_started,
-        power_lock,
-        operation_lock,
-        telegram_state,
-        notifier,
-        app_config,
-        settings,
-        https_lock,
-        battery,
-        wake_watch,
-        sleep_watch,
-    );
-}
-
-/// `transition` が要求した開始だけを実行する。判定は行わない。
-#[allow(clippy::too_many_arguments)]
-fn apply_online_actions(
-    actions: online_state::OnlineActions,
-    sntp: &mut Option<esp_idf_svc::sntp::EspSntp<'static>>,
-    telegram_started: &mut bool,
-    alexa_started: &mut bool,
-    power_lock: &telegram::PowerLock,
-    operation_lock: &telegram::OperationLock,
-    telegram_state: &Arc<Mutex<telegram::State>>,
-    notifier: &mut Option<telegram::Notifier>,
-    app_config: &Arc<AppConfig>,
-    settings: &Arc<RuntimeSettings>,
-    https_lock: &telegram::HttpsLock,
-    battery: &telegram::SharedBattery,
-    wake_watch: &telegram::SharedWakeWatch,
-    sleep_watch: &telegram::SharedSleepWatch,
-) {
-    if actions.start_sntp {
-        // m5stack-pc-bridgeはtimestampを検証するため、電源操作前に時計同期が必要になる。
-        // ここではSNTP開始だけ行い、同期待ちは別スレッド側に任せる。
-        match net::start_sntp() {
-            Ok(started) => {
-                println!("SNTP started");
-                *sntp = Some(started);
-            }
-            Err(e) => println!("SNTP start failed: {e}"),
-        }
-    }
-
-    if actions.start_notifier {
-        // PC状態変化などをUIループから送るための送信専用スレッド。
-        *notifier = telegram::start_notifier(
-            Arc::clone(app_config),
-            Arc::clone(settings),
-            https_lock.clone(),
-        );
-    }
-
-    if actions.start_telegram {
-        let client = telegram::Client::new(
-            Arc::clone(power_lock),
-            operation_lock.clone(),
-            Arc::clone(app_config),
-            Arc::clone(settings),
-            https_lock.clone(),
-            battery.clone(),
-            wake_watch.clone(),
-            sleep_watch.clone(),
-        );
-        let state_handle = Arc::clone(telegram_state);
-        // long pollingでUIやSTATUS更新を止めないよう、Telegramは専用スレッドで動かす。
-        match std::thread::Builder::new()
-            .stack_size(12 * 1024)
-            .spawn(move || client.run(state_handle))
-        {
-            Ok(_) => {
-                *telegram_started = true;
-                println!("telegram: polling task started");
-                // 起動通知は polling 開始の初回だけ送る。この `if actions.start_telegram`
-                // ブロックは未起動のときだけ通り、起動後は要求自体が出ないため、
-                // 再接続で誤発火しない。
-                // `Notifier::notify` は mpsc 送信だけで即戻り、送信失敗も
-                // 通知スレッド側でログに留めるため、起動処理を止めない。
-                if let Some(notifier) = notifier.as_ref() {
-                    notifier.notify(telegram::boot_notification_text());
-                }
-            }
-            Err(e) => println!("telegram: failed to start polling thread: {e}"),
-        }
-    }
-
-    if !*alexa_started && crate::alexa::is_configured(app_config.as_ref()) {
-        let cfg = Arc::clone(app_config);
-        let st = Arc::clone(settings);
-        let pl = Arc::clone(power_lock);
-        let ol = operation_lock.clone();
-        let ww = wake_watch.clone();
-        match std::thread::Builder::new()
-            .stack_size(12 * 1024)
-            .spawn(move || crate::alexa::run(cfg, st, pl, ol, ww))
-        {
-            Ok(_) => {
-                *alexa_started = true;
-                println!("alexa: ws task started");
-            }
-            Err(e) => println!("alexa: failed to start ws thread: {e}"),
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoopAction {
     Continue,
@@ -209,13 +62,10 @@ fn poll_wifi(
     nvs_partition: &EspDefaultNvsPartition,
     app_config: &Arc<AppConfig>,
     status: &mut Status<'_>,
-    sntp: &mut Option<esp_idf_svc::sntp::EspSntp<'static>>,
-    telegram_started: &mut bool,
-    alexa_started: &mut bool,
+    online_services: &mut OnlineServices,
     power_lock: &telegram::PowerLock,
     operation_lock: &telegram::OperationLock,
     telegram_state: &Arc<Mutex<telegram::State>>,
-    notifier: &mut Option<telegram::Notifier>,
     settings: &Arc<RuntimeSettings>,
     https_lock: &telegram::HttpsLock,
     battery_shared: &telegram::SharedBattery,
@@ -254,19 +104,7 @@ fn poll_wifi(
             }
         }
 
-        let event = if wifi.as_ref().is_some_and(net::Wifi::is_up) {
-            online_state::OnlineEvent::WifiConnected
-        } else {
-            online_state::OnlineEvent::WifiDisconnected
-        };
-        let (next, actions) = online_state::OnlineState::from_parts(
-            status.wifi_connected,
-            sntp.is_some(),
-            notifier.is_some(),
-            *telegram_started,
-        )
-        .transition(event, telegram::is_configured(app_config.as_ref()));
-        let now_connected = next.is_online();
+        let now_connected = wifi.as_ref().is_some_and(net::Wifi::is_up);
         if now_connected != status.wifi_connected {
             status.wifi_connected = now_connected;
             if !status.wifi_connected {
@@ -282,24 +120,18 @@ fn poll_wifi(
                 calendar_day,
             )?;
         }
-        if now_connected {
-            apply_online_actions(
-                actions,
-                sntp,
-                telegram_started,
-                alexa_started,
-                power_lock,
-                operation_lock,
-                telegram_state,
-                notifier,
-                app_config,
-                settings,
-                https_lock,
-                battery_shared,
-                wake_watch_shared,
-                sleep_watch_shared,
-            );
-        }
+        online_services.start_if_connected(
+            now_connected,
+            power_lock,
+            operation_lock,
+            telegram_state,
+            app_config,
+            settings,
+            https_lock,
+            battery_shared,
+            wake_watch_shared,
+            sleep_watch_shared,
+        );
     }
     Ok(())
 }
@@ -1020,10 +852,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // UIループとTelegramスレッドで共有する。
     let operation_lock = telegram::OperationLock::default();
     let telegram_state = Arc::new(Mutex::new(telegram::State::Disabled));
-    let mut sntp: Option<esp_idf_svc::sntp::EspSntp<'static>> = None;
-    let mut telegram_started = false;
-    let mut alexa_started = false;
-    let mut notifier: Option<telegram::Notifier> = None;
+    let mut online_services = OnlineServices::default();
     // Telegramのpollingスレッドと通知スレッドで共有するTLS直列化ロック。
     // mbedTLSは実質同時1本のため、両スレッドへ同じものを渡す(Issue #127)。
     let https_lock: telegram::HttpsLock = Arc::new(Mutex::new(()));
@@ -1076,23 +905,18 @@ fn main() -> Result<(), Box<dyn Error>> {
     // DNSを試したか。未試行と解決失敗を区別し、失敗後の再解決で
     // UIループを止め続けないための旗。
     let mut status_dns_tried = status.wifi_connected;
-    if status.wifi_connected {
-        start_online_services(
-            &mut sntp,
-            &mut telegram_started,
-            &mut alexa_started,
-            &power_lock,
-            &operation_lock,
-            &telegram_state,
-            &mut notifier,
-            &app_config,
-            &settings,
-            &https_lock,
-            &battery_shared,
-            &wake_watch_shared,
-            &sleep_watch_shared,
-        );
-    }
+    online_services.start_if_connected(
+        status.wifi_connected,
+        &power_lock,
+        &operation_lock,
+        &telegram_state,
+        &app_config,
+        &settings,
+        &https_lock,
+        &battery_shared,
+        &wake_watch_shared,
+        &sleep_watch_shared,
+    );
 
     refresh_main(&mut display, &status, &app_config, &mut clock_minute)?;
 
@@ -1139,13 +963,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             &nvs_partition,
             &app_config,
             &mut status,
-            &mut sntp,
-            &mut telegram_started,
-            &mut alexa_started,
+            &mut online_services,
             &power_lock,
             &operation_lock,
             &telegram_state,
-            &mut notifier,
             &settings,
             &https_lock,
             &battery_shared,
@@ -1180,7 +1001,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &toast_text,
             &screen,
             &mut power_notify,
-            &notifier,
+            &online_services.notifier,
         )?;
 
         poll_pc_status(
@@ -1199,7 +1020,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &wake_watch_shared,
             &sleep_watch_shared,
             &mut stable_notify,
-            &notifier,
+            &online_services.notifier,
             &mut ota_validated,
             display_ok,
         )?;
@@ -1258,7 +1079,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &power_lock,
             &operation_lock,
             &wake_watch_shared,
-            &notifier,
+            &online_services.notifier,
             &mut clock_minute,
             &mut calendar_day,
         )? == LoopAction::Continue
