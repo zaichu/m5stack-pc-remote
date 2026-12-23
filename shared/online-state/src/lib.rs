@@ -7,6 +7,10 @@
 
 /// オンラインサービスの起動済み flags。`OnlineState` の両バリアントが持つ。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "各サービスの起動有無は互いに独立しており、1つの状態にまとめられない"
+)]
 pub struct Services {
     pub sntp_started: bool,
     pub notifier_started: bool,
@@ -31,6 +35,10 @@ pub enum OnlineEvent {
 
 /// 呼び出し側が行うべき副作用の一覧。すべてhostテスト可能な純粋な判定結果。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "各サービスの開始要求は互いに独立しており、1つの状態にまとめられない"
+)]
 pub struct OnlineActions {
     pub start_sntp: bool,
     pub start_notifier: bool,
@@ -50,6 +58,10 @@ impl OnlineState {
     }
 
     /// 呼び出し側の実ハンドル(`Option` の有無と起動済み旗)から組み立てる。
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "firmware が持つ Option の有無と起動済み旗をそのまま受け取る"
+    )]
     pub const fn from_parts(
         wifi_connected: bool,
         sntp_started: bool,

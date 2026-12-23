@@ -271,7 +271,10 @@ mod tests {
         );
         assert_eq!(called.get(), 1);
         // 解決不能は空(呼び出し側はSTATUSをオフ扱いにする)。
-        assert!(resolve_status_addr_with("my-pc.local:80", |_| Vec::new()).is_empty());
+        assert_eq!(
+            resolve_status_addr_with("my-pc.local:80", |_| Vec::new()),
+            Vec::new()
+        );
     }
 
     #[test]

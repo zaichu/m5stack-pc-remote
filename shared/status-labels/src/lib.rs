@@ -21,8 +21,8 @@ mod tests {
     #[test]
     fn online_and_offline_map_to_different_non_empty_labels() {
         assert_ne!(pc_online_label_ja(true), pc_online_label_ja(false));
-        assert!(!pc_online_label_ja(true).is_empty());
-        assert!(!pc_online_label_ja(false).is_empty());
+        assert_ne!(pc_online_label_ja(true), "");
+        assert_ne!(pc_online_label_ja(false), "");
     }
 
     #[test]

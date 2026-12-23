@@ -24,10 +24,13 @@ mod tests {
 
     #[test]
     fn current_time_is_synced() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system clock before UNIX epoch")
-            .as_secs() as i64;
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock before UNIX epoch")
+                .as_secs(),
+        )
+        .expect("UNIX time fits in i64");
         assert!(is_ntp_synced(now));
         assert!(is_ntp_synced(now + 60));
     }

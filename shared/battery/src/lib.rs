@@ -61,8 +61,11 @@ pub fn percent_from_volts(volts: f32) -> u8 {
     100
 }
 
-// 呼び出し側が隣接するCURVE値の間だけを補間し、丸め後も0〜100に収まる。
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "呼び出し側が隣接するCURVE値の間だけを補間し、丸め後も0〜100に収まる"
+)]
 fn round5_percent(percent: f32) -> u8 {
     ((percent / 5.0).round() * 5.0) as u8
 }
@@ -324,33 +327,33 @@ mod tests {
 
     // --- needs_redraw ---
 
-    fn display(percent: u8, powered: bool, charging: bool) -> Option<DisplayState> {
-        Some(DisplayState {
+    const fn display(percent: u8, powered: bool, charging: bool) -> DisplayState {
+        DisplayState {
             percent,
             powered,
             charging,
-        })
+        }
     }
 
     #[test]
     fn redraws_only_when_display_values_change() {
         // 全く同じ値なら描き直さない(ちらつき防止)。
         assert!(!needs_redraw(
-            display(95, false, false),
-            display(95, false, false)
+            Some(display(95, false, false)),
+            Some(display(95, false, false))
         ));
         // percent・給電・充電のいずれかが変われば描き直す。
         assert!(needs_redraw(
-            display(95, false, false),
-            display(90, false, false)
+            Some(display(95, false, false)),
+            Some(display(90, false, false))
         ));
         assert!(needs_redraw(
-            display(95, false, false),
-            display(95, true, false)
+            Some(display(95, false, false)),
+            Some(display(95, true, false))
         ));
         assert!(needs_redraw(
-            display(95, true, false),
-            display(95, true, true)
+            Some(display(95, true, false)),
+            Some(display(95, true, true))
         ));
     }
 
@@ -358,8 +361,8 @@ mod tests {
     fn redraws_on_read_failure_transitions() {
         // 読み取り失敗(None)の発生・復帰も変化として描き直す。
         // 固まったままの表示と区別がつかなくなるのを防ぐ。
-        assert!(needs_redraw(display(95, false, false), None));
-        assert!(needs_redraw(None, display(95, false, false)));
+        assert!(needs_redraw(Some(display(95, false, false)), None));
+        assert!(needs_redraw(None, Some(display(95, false, false))));
         // 失敗が続く間は描き直さない。
         assert!(!needs_redraw(None, None));
     }
