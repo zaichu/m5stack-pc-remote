@@ -8,16 +8,17 @@ use serde_json::{Value, json};
 use notify_stable::AlertThrottle;
 use telegram_cursor::UpdateCursor;
 
+use crate::Shared;
 use crate::app_config::AppConfig;
 use crate::bridge_client::{self, PowerAction, PowerActionLabel};
 use crate::net;
 use crate::settings::RuntimeSettings;
 
 use super::{
-    ALLOWED_WHILE_LOCKED, Api, BACKOFF_MAX, BACKOFF_MIN, FIRMWARE_VERSION, HttpsLock,
-    OperationLock, PowerLock, SharedBattery, SharedSleepWatch, SharedWakeWatch, State,
-    allowed_chat_id, begin_sleep_watch, begin_wake_watch, ensure_root_ca, lock_battery, lock_https,
-    lock_power, lock_state,
+    ALLOWED_WHILE_LOCKED, Api, BACKOFF_MAX, BACKOFF_MIN, FIRMWARE_VERSION, OperationLock,
+    PowerLock, SharedBattery, SharedSleepWatch, SharedWakeWatch, State, allowed_chat_id,
+    begin_sleep_watch, begin_wake_watch, ensure_root_ca, lock_battery, lock_https, lock_power,
+    lock_state,
 };
 
 mod confirmation;
@@ -92,6 +93,7 @@ impl Callback {
 
 /// callback_dataが指す確認の対象。値そのもの(新しいIP等)はcallback_dataに
 /// 入れない(Codexレビュー方針)。nonceだけで、実際の中身は`pending`側が持つ。
+#[derive(Clone, Copy)]
 enum ConfirmationTarget {
     Power(PowerAction),
     Config,
@@ -101,11 +103,11 @@ enum ConfirmationTarget {
 impl ConfirmationTarget {
     /// ボタンが指す対象と、実際に保留されている確認が一致するか。
     /// 一致しないボタン(古いメッセージ、別種類の保留との衝突)は無効として扱う。
-    fn matches(&self, kind: &PendingKind) -> bool {
+    fn matches(self, kind: &PendingKind) -> bool {
         match (self, kind) {
-            (Self::Power(a), PendingKind::Power(b)) => a == b,
-            (Self::Config, PendingKind::Config(_)) => true,
-            (Self::FirmwareUpdate, PendingKind::FirmwareUpdate { .. }) => true,
+            (Self::Power(a), PendingKind::Power(b)) => a == *b,
+            (Self::Config, PendingKind::Config(_))
+            | (Self::FirmwareUpdate, PendingKind::FirmwareUpdate { .. }) => true,
             _ => false,
         }
     }
@@ -238,32 +240,22 @@ pub struct Client {
     unauthorized_alerts: AlertThrottle,
 }
 impl Client {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        power_lock: PowerLock,
-        operation_lock: OperationLock,
-        config: Arc<AppConfig>,
-        settings: Arc<RuntimeSettings>,
-        https: HttpsLock,
-        battery: SharedBattery,
-        wake_watch: SharedWakeWatch,
-        sleep_watch: SharedSleepWatch,
-    ) -> Self {
+    pub fn new(shared: &Shared) -> Self {
         Self {
             cursor: UpdateCursor::new(),
             pending: Confirmation::default(),
             pending_input: None,
-            power_lock,
-            operation_lock,
+            power_lock: Arc::clone(&shared.power_lock),
+            operation_lock: shared.operation_lock.clone(),
             api: Api {
-                config: Arc::clone(&config),
-                https,
+                config: Arc::clone(&shared.config),
+                https: shared.https_lock.clone(),
             },
-            config,
-            settings,
-            battery,
-            wake_watch,
-            sleep_watch,
+            config: Arc::clone(&shared.config),
+            settings: Arc::clone(&shared.settings),
+            battery: shared.battery.clone(),
+            wake_watch: shared.wake_watch.clone(),
+            sleep_watch: shared.sleep_watch.clone(),
             // 抑制ポリシー(閾値・間隔)はbridgeと共有する。
             unauthorized_alerts: AlertThrottle::default(),
         }
@@ -378,7 +370,7 @@ impl Client {
         });
 
         self.api
-            .send_message_with_keyboard(chat_id, &text, json!(rows));
+            .send_message_with_keyboard(chat_id, &text, &json!(rows));
     }
 
     /// 値の入力待ちを開始する。次に届いた非コマンドのテキストを値として扱う。
@@ -408,7 +400,7 @@ impl Client {
         match kind.parse(raw) {
             Ok(change) => {
                 let current = kind.current(&self.settings);
-                self.request_config_confirmation(chat_id, change, current);
+                self.request_config_confirmation(chat_id, change, &current);
             }
             Err(message) => {
                 self.pending_input = Some(PendingInput {
@@ -441,7 +433,7 @@ impl Client {
     }
 
     fn perform_wake(&self) -> bool {
-        let _guard = lock_power(&self.power_lock);
+        let guard = lock_power(&self.power_lock);
         let wol_port = self.settings.wol_port();
         let wol_ok = match net::send_wake_on_lan(&self.config.pc_mac_address, wol_port) {
             Ok(()) => {
@@ -453,7 +445,7 @@ impl Client {
                 false
             }
         };
-        drop(_guard);
+        drop(guard);
         if wol_ok {
             // すでにオンなら待機しない。pollingスレッドはUI側の最新状態を
             // 持たないため、その場でSTATUS相当の疎通確認をする
@@ -509,7 +501,7 @@ impl Client {
         &mut self,
         chat_id: i64,
         change: ConfigChange,
-        current_value: String,
+        current_value: &str,
     ) {
         let label = change.label_ja();
         let new_value = change.display_value();
@@ -630,7 +622,7 @@ impl Client {
         match command {
             "/status" => {
                 let (text, rows) = self.status_message();
-                self.api.send_status(chat_id, &text, rows);
+                self.api.send_status(chat_id, &text, &rows);
             }
             "/settings" => self.send_settings_menu(chat_id),
             "/lock" => {
@@ -693,6 +685,58 @@ impl Client {
         }
     }
 
+    fn handle_status_callback(
+        &mut self,
+        callback: &Value,
+        id: &str,
+        chat_id: i64,
+        action: StatusAction,
+    ) {
+        match action {
+            StatusAction::Refresh => {
+                let message_id = callback["message"]["message_id"]
+                    .as_i64()
+                    .unwrap_or_default();
+                let (text, rows) = self.status_message();
+                if chat_id != 0 && message_id != 0 {
+                    self.api.edit_status(chat_id, message_id, &text, &rows);
+                }
+                self.api.answer_callback_query(id, "最新の状態にしました");
+            }
+            StatusAction::Wake => {
+                self.api.answer_callback_query(id, "PCの起動を指示します");
+                if chat_id != 0 {
+                    self.do_wake(chat_id);
+                }
+            }
+            StatusAction::Reboot | StatusAction::Shutdown => {
+                let power = if matches!(action, StatusAction::Reboot) {
+                    PowerAction::Reboot
+                } else {
+                    PowerAction::Shutdown
+                };
+                self.api.answer_callback_query(id, power.label_ja());
+                if chat_id != 0 {
+                    self.request_confirmation(chat_id, power);
+                }
+            }
+        }
+    }
+
+    fn handle_lock_callback(&mut self, id: &str, chat_id: i64, locked: bool) {
+        self.set_operation_lock(locked);
+        let reply = if locked {
+            "操作をロックしました"
+        } else {
+            "操作のロックを解除しました"
+        };
+        self.api.answer_callback_query(id, reply);
+        if chat_id != 0 {
+            // 切り替え後の状態でメニューを出し直す。
+            self.send_settings_menu(chat_id);
+        }
+    }
+
     fn handle_callback_query(&mut self, callback: &Value) {
         let id = callback["id"].as_str().unwrap_or_default().to_string();
         let from_id = callback["from"]["id"].as_i64().unwrap_or_default();
@@ -744,49 +788,11 @@ impl Client {
             Callback::Status(action) => {
                 // ロック中の拒否は上の共通判定で済んでいる。ここでは
                 // 既存のコマンドと同じ入口へ渡すだけにして、経路を二重に持たない。
-                match action {
-                    StatusAction::Refresh => {
-                        let message_id = callback["message"]["message_id"]
-                            .as_i64()
-                            .unwrap_or_default();
-                        let (text, rows) = self.status_message();
-                        if chat_id != 0 && message_id != 0 {
-                            self.api.edit_status(chat_id, message_id, &text, rows);
-                        }
-                        self.api.answer_callback_query(&id, "最新の状態にしました");
-                    }
-                    StatusAction::Wake => {
-                        self.api.answer_callback_query(&id, "PCの起動を指示します");
-                        if chat_id != 0 {
-                            self.do_wake(chat_id);
-                        }
-                    }
-                    StatusAction::Reboot | StatusAction::Shutdown => {
-                        let power = if matches!(action, StatusAction::Reboot) {
-                            PowerAction::Reboot
-                        } else {
-                            PowerAction::Shutdown
-                        };
-                        self.api.answer_callback_query(&id, power.label_ja());
-                        if chat_id != 0 {
-                            self.request_confirmation(chat_id, power);
-                        }
-                    }
-                }
+                self.handle_status_callback(callback, &id, chat_id, action);
                 return;
             }
             Callback::SetLock(locked) => {
-                self.set_operation_lock(locked);
-                let reply = if locked {
-                    "操作をロックしました"
-                } else {
-                    "操作のロックを解除しました"
-                };
-                self.api.answer_callback_query(&id, reply);
-                if chat_id != 0 {
-                    // 切り替え後の状態でメニューを出し直す。
-                    self.send_settings_menu(chat_id);
-                }
+                self.handle_lock_callback(&id, chat_id, locked);
                 return;
             }
         };
@@ -977,9 +983,9 @@ impl Client {
             // Issue #163 c0: 接続確立から応答完了までの所要時間を出す。
             // URL(tokenを含む)は出さず、method名とミリ秒だけ。
             let started = Instant::now();
-            let mut client = self
-                .api
-                .http_client_with_timeout(Duration::from_secs(u64::from(long_poll_timeout) + 10))?;
+            let mut client = Api::http_client_with_timeout(Duration::from_secs(
+                u64::from(long_poll_timeout) + 10,
+            ))?;
             let request = client.request(Method::Get, &url, &[])?;
             let mut response = request.submit()?;
             let status = response.status();
@@ -1021,10 +1027,10 @@ impl Client {
     }
 
     /// 専用スレッドでlong pollingを継続する。
-    pub fn run(mut self, state: Arc<Mutex<State>>) {
+    pub fn run(mut self, state: &Mutex<State>) {
         if let Err(e) = ensure_root_ca() {
             println!("telegram: root CA install failed: {e}");
-            *lock_state(&state) = State::Error;
+            *lock_state(state) = State::Error;
             return;
         }
 
@@ -1032,18 +1038,18 @@ impl Client {
         net::wait_for_time_sync(net::NTP_SYNC_WAIT);
 
         let mut backoff = BACKOFF_MIN;
-        *lock_state(&state) = State::Polling;
+        *lock_state(state) = State::Polling;
 
         loop {
             match self.poll_once() {
                 Ok(()) => {
                     backoff = BACKOFF_MIN;
-                    *lock_state(&state) = State::Polling;
+                    *lock_state(state) = State::Polling;
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => {
                     println!("telegram poll error: {e}");
-                    *lock_state(&state) = State::Error;
+                    *lock_state(state) = State::Error;
                     std::thread::sleep(backoff);
                     backoff = (backoff * 2).min(BACKOFF_MAX);
                 }

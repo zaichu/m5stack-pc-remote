@@ -1,6 +1,6 @@
 [package]
 name = "m5remote-rust"
-version = "0.19.4"
+version = "0.19.5"
 edition = "2024"
 rust-version = "1.100"
 resolver = "2"
@@ -78,11 +78,13 @@ opt-level = "z"
 unused_dependencies = "warn"
 
 [lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+doc_markdown = "allow"
+must_use_candidate = "allow"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 use_self = "warn"
 missing_const_for_fn = "warn"
-redundant_closure_for_method_calls = "warn"
-map_unwrap_or = "warn"
 manual_is_multiple_of = "warn"
-cast_lossless = "warn"
-ignored_unit_patterns = "warn"
-single_match_else = "warn"

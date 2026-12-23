@@ -57,31 +57,6 @@ impl OnlineState {
         Self::Offline(Services::default())
     }
 
-    /// 呼び出し側の実ハンドル(`Option` の有無と起動済み旗)から組み立てる。
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "firmware が持つ Option の有無と起動済み旗をそのまま受け取る"
-    )]
-    pub const fn from_parts(
-        wifi_connected: bool,
-        sntp_started: bool,
-        notifier_started: bool,
-        telegram_started: bool,
-        alexa_started: bool,
-    ) -> Self {
-        let services = Services {
-            sntp_started,
-            notifier_started,
-            telegram_started,
-            alexa_started,
-        };
-        if wifi_connected {
-            Self::Online(services)
-        } else {
-            Self::Offline(services)
-        }
-    }
-
     pub const fn is_online(&self) -> bool {
         matches!(self, Self::Online(_))
     }
@@ -136,7 +111,10 @@ mod tests {
 
     #[test]
     fn alexa_retries_failed_start_until_success() {
-        let offline = OnlineState::from_parts(false, true, true, true, false);
+        let offline = OnlineState::Offline(Services {
+            alexa_started: false,
+            ..full_services()
+        });
         let (_, actions) = offline.transition(OnlineEvent::WifiDisconnected, true, true);
         assert_eq!(actions, OnlineActions::none());
 
@@ -145,7 +123,7 @@ mod tests {
         let (_, retry) = online.transition(OnlineEvent::WifiConnected, true, true);
         assert_eq!(retry, actions);
 
-        let started = OnlineState::from_parts(true, true, true, true, true);
+        let started = OnlineState::Online(full_services());
         let (offline, _) = started.transition(OnlineEvent::WifiDisconnected, true, true);
         let (_, actions) = offline.transition(OnlineEvent::WifiConnected, true, true);
         assert_eq!(actions, OnlineActions::none());
@@ -191,7 +169,10 @@ mod tests {
     #[test]
     fn connected_poll_retries_only_failed_starts() {
         // 接続中の再判定は冪等。SNTP開始に失敗していた分だけ再試行する。
-        let state = OnlineState::from_parts(true, false, true, true, true);
+        let state = OnlineState::Online(Services {
+            sntp_started: false,
+            ..full_services()
+        });
         let (next, actions) = state.transition(OnlineEvent::WifiConnected, true, true);
         assert_eq!(next, state);
         assert!(actions.start_sntp);
@@ -253,25 +234,6 @@ mod tests {
         let (_, actions) =
             OnlineState::initial().transition(OnlineEvent::WifiConnected, true, true);
         assert!(actions.start_sntp);
-    }
-
-    #[test]
-    fn from_parts_round_trips_flags() {
-        // 呼び出し側の実ハンドルとの対応がずれていないこと。
-        let state = OnlineState::from_parts(false, true, false, true, false);
-        assert!(!state.is_online());
-        assert_eq!(
-            state.services(),
-            Services {
-                sntp_started: true,
-                notifier_started: false,
-                telegram_started: true,
-                alexa_started: false,
-            }
-        );
-        let state = OnlineState::from_parts(true, false, false, false, false);
-        assert!(state.is_online());
-        assert_eq!(state.services(), Services::default());
     }
 }
 

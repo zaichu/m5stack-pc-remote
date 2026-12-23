@@ -154,7 +154,7 @@ where
 }
 
 impl Battery {
-    pub const fn display_state(&self) -> battery::DisplayState {
+    pub const fn display_state(self) -> battery::DisplayState {
         battery::DisplayState {
             percent: self.percent,
             powered: self.powered,
@@ -227,7 +227,7 @@ pub type Core2Display<'d> = mipidsi::Display<
 /// SPI DMAが使えないため、`MALLOC_CAP_DMA` で固定する(ESP-IDF公式)。
 fn alloc_dma_buffer() -> &'static mut [u8] {
     let ptr = unsafe {
-        esp_idf_sys::heap_caps_malloc(SPI_BUFFER_SIZE, esp_idf_sys::MALLOC_CAP_DMA) as *mut u8
+        esp_idf_sys::heap_caps_malloc(SPI_BUFFER_SIZE, esp_idf_sys::MALLOC_CAP_DMA).cast::<u8>()
     };
     assert!(!ptr.is_null(), "SPI DMA buffer allocation failed");
     // 端数送出時のゴミ転送を避けるためゼロ初期化(起動時1回だけのコスト)。

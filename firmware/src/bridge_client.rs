@@ -80,7 +80,7 @@ pub(crate) fn unix_now() -> Result<u64, Box<dyn Error>> {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     // NTP同期前の時計で署名しても、bridge側のtimestamp検証で弾かれる。
     // 送信前に止めた方が原因が分かりやすい。
-    if !crate::net::is_ntp_synced(secs as i64) {
+    if !crate::net::is_ntp_synced(secs.cast_signed()) {
         return Err("system clock is not NTP-synced yet".into());
     }
     Ok(secs)
@@ -109,7 +109,14 @@ pub(crate) fn request_signature(
     request_nonce: &str,
     body: &[u8],
 ) -> Result<String, pc_remote_signing::SigningError> {
-    pc_remote_signing::sign_request(secret, method, path, timestamp as i64, request_nonce, body)
+    pc_remote_signing::sign_request(
+        secret,
+        method,
+        path,
+        timestamp.cast_signed(),
+        request_nonce,
+        body,
+    )
 }
 
 /// 署名済みの電源操作を送り、HTTPステータスコードを返す。2xxだけを受理扱いにする。

@@ -13,7 +13,7 @@ pub fn wait_for_time_sync(timeout: Duration) -> bool {
     loop {
         let synced = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .is_ok_and(|d| is_ntp_synced(d.as_secs() as i64));
+            .is_ok_and(|d| is_ntp_synced(d.as_secs().cast_signed()));
         if synced {
             return true;
         }

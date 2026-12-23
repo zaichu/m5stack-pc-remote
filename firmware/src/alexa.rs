@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app_config::AppConfig;
@@ -16,25 +15,19 @@ pub fn build_ws_url(base: &str, timestamp: i64, nonce: &str, signature: &str) ->
 
 #[cfg(target_os = "espidf")]
 pub fn run(
-    config: Arc<AppConfig>,
-    settings: Arc<RuntimeSettings>,
-    power_lock: PowerLock,
-    operation_lock: OperationLock,
-    wake_watch: SharedWakeWatch,
+    config: &AppConfig,
+    settings: &RuntimeSettings,
+    power_lock: &PowerLock,
+    operation_lock: &OperationLock,
+    wake_watch: &SharedWakeWatch,
 ) {
     let mut delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
     loop {
-        if !is_configured(&config) {
+        if !is_configured(config) {
             std::thread::sleep(Duration::from_secs(60));
             continue;
         }
-        match connect_and_serve(
-            &config,
-            &settings,
-            &power_lock,
-            &operation_lock,
-            &wake_watch,
-        ) {
+        match connect_and_serve(config, settings, power_lock, operation_lock, wake_watch) {
             Ok(()) => {
                 delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
                 std::thread::sleep(Duration::from_secs(delay_secs));
@@ -71,7 +64,6 @@ fn connect_and_serve(
     operation_lock: &OperationLock,
     wake_watch: &SharedWakeWatch,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use esp_idf_svc::ws::client::{EspWebSocketClient, EspWebSocketClientConfig};
     use std::sync::mpsc;
 
     let timestamp = bridge_client::unix_now()?;
@@ -86,62 +78,14 @@ fn connect_and_serve(
     )?;
     let url = build_ws_url(
         &config.alexa_worker_url,
-        timestamp as i64,
+        timestamp.cast_signed(),
         &nonce,
         &signature,
     )
     .ok_or("alexa ws url is not a valid https URL")?;
-    let ws_config = EspWebSocketClientConfig {
-        crt_bundle_attach: Some(esp_idf_sys::esp_crt_bundle_attach),
-        disable_auto_reconnect: true,
-        disable_pingpong_discon: false,
-        ping_interval_sec: Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS),
-        pingpong_timeout_sec: Duration::from_secs(10),
-        keep_alive_idle: Some(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS)),
-        keep_alive_interval: Some(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS)),
-        buffer_size: 1024,
-        task_stack: 4096,
-        network_timeout_ms: Duration::from_secs(5),
-        reconnect_timeout_ms: Duration::from_secs(1),
-        ..Default::default()
-    };
-    let (tx, rx) = mpsc::channel::<WsEvent>();
-    *WS_EVENT_TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
-    let client = match EspWebSocketClient::new(&url, &ws_config, Duration::from_secs(3), {
-        move |event| {
-            let guard = WS_EVENT_TX.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tx) = guard.as_ref() else {
-                return;
-            };
-            match event {
-                Ok(event) => match &event.event_type {
-                    esp_idf_svc::ws::client::WebSocketEventType::Connected => {
-                        let _ = tx.send(WsEvent::Connected);
-                    }
-                    esp_idf_svc::ws::client::WebSocketEventType::Text(text) => {
-                        let _ = tx.send(WsEvent::Message(text.as_bytes().to_vec()));
-                    }
-                    esp_idf_svc::ws::client::WebSocketEventType::Disconnected
-                    | esp_idf_svc::ws::client::WebSocketEventType::Closed
-                    | esp_idf_svc::ws::client::WebSocketEventType::Close(_) => {
-                        let _ = tx.send(WsEvent::Disconnected);
-                    }
-                    _ => {}
-                },
-                Err(_) => {
-                    let _ = tx.send(WsEvent::Disconnected);
-                }
-            }
-        }
-    }) {
-        Ok(client) => client,
-        Err(e) => {
-            *WS_EVENT_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            return Err(e.into());
-        }
-    };
+    let (client, rx) = open_client(&url)?;
     let first = rx.recv_timeout(CONNECT_TIMEOUT);
-    let mut connected = false;
+    let mut connected;
     let mut last: Option<alexa_command::PendingCommand> = None;
     match first {
         Ok(WsEvent::Connected) => {
@@ -214,9 +158,81 @@ fn connect_and_serve(
 }
 
 #[cfg(target_os = "espidf")]
+fn open_client(
+    url: &str,
+) -> Result<
+    (
+        esp_idf_svc::ws::client::EspWebSocketClient<'static>,
+        std::sync::mpsc::Receiver<WsEvent>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    use esp_idf_svc::ws::client::{EspWebSocketClient, EspWebSocketClientConfig};
+    use std::sync::mpsc;
+
+    let ws_config = EspWebSocketClientConfig {
+        crt_bundle_attach: Some(esp_idf_sys::esp_crt_bundle_attach),
+        disable_auto_reconnect: true,
+        disable_pingpong_discon: false,
+        ping_interval_sec: Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS),
+        pingpong_timeout_sec: Duration::from_secs(10),
+        keep_alive_idle: Some(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS)),
+        keep_alive_interval: Some(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS)),
+        buffer_size: 1024,
+        task_stack: 4096,
+        network_timeout_ms: Duration::from_secs(5),
+        reconnect_timeout_ms: Duration::from_secs(1),
+        ..Default::default()
+    };
+    let (tx, rx) = mpsc::channel::<WsEvent>();
+    *WS_EVENT_TX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
+    match EspWebSocketClient::new(url, &ws_config, Duration::from_secs(3), {
+        move |event| {
+            let guard = WS_EVENT_TX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(tx) = guard.as_ref() else {
+                return;
+            };
+            match event {
+                Ok(event) => match &event.event_type {
+                    esp_idf_svc::ws::client::WebSocketEventType::Connected => {
+                        let _ = tx.send(WsEvent::Connected);
+                    }
+                    esp_idf_svc::ws::client::WebSocketEventType::Text(text) => {
+                        let _ = tx.send(WsEvent::Message(text.as_bytes().to_vec()));
+                    }
+                    esp_idf_svc::ws::client::WebSocketEventType::Disconnected
+                    | esp_idf_svc::ws::client::WebSocketEventType::Closed
+                    | esp_idf_svc::ws::client::WebSocketEventType::Close(_) => {
+                        let _ = tx.send(WsEvent::Disconnected);
+                    }
+                    _ => {}
+                },
+                Err(_) => {
+                    let _ = tx.send(WsEvent::Disconnected);
+                }
+            }
+        }
+    }) {
+        Ok(client) => Ok((client, rx)),
+        Err(e) => {
+            *WS_EVENT_TX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            Err(e.into())
+        }
+    }
+}
+
+#[cfg(target_os = "espidf")]
 fn destroy_client(client: esp_idf_svc::ws::client::EspWebSocketClient<'static>) {
     use esp_idf_svc::handle::RawHandle;
-    *WS_EVENT_TX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *WS_EVENT_TX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let handle = client.handle();
     std::mem::forget(client);
     unsafe {
@@ -271,11 +287,11 @@ fn execute(
     }
     match pending.command {
         alexa_command::AlexaCommand::Wake => {
-            let _guard = lock_power(power_lock);
+            let guard = lock_power(power_lock);
             match crate::net::send_wake_on_lan(&config.pc_mac_address, settings.wol_port()) {
                 Ok(()) => {
                     println!("WOL sent");
-                    drop(_guard);
+                    drop(guard);
                     let online_now = crate::net::check_pc_online(
                         &settings.pc_status_addr(),
                         crate::net::STATUS_PROBE_TIMEOUT,

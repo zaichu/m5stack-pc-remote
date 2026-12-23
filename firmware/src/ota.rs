@@ -161,8 +161,8 @@ pub fn run_ota_update(
 ///
 /// 通常起動で呼んでも無害(未pendingならno-op)。失敗しても「次回起動で旧slotへ
 /// 戻る」方向なのでpanicせずログに留めてよい。戻り値はマークを試みたかどうか。
-pub fn mark_app_valid_after_self_test(checks: &BootChecks) -> Result<bool, String> {
-    if !pc_remote_signing::boot_self_test_passed(checks) {
+pub fn mark_app_valid_after_self_test(checks: BootChecks) -> Result<bool, String> {
+    if !pc_remote_signing::boot_self_test_passed(&checks) {
         return Ok(false);
     }
     let mut ota = EspOta::new().map_err(|e| e.to_string())?;

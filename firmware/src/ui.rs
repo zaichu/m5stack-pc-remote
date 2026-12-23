@@ -53,7 +53,10 @@ impl Button {
     /// 当たり判定。右端・下端は含めない(`Rectangle::new` と同じ上限排他。
     /// `<=` にすると描画より1px広くなる)。
     pub const fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.x && x < self.x + self.w as i32 && y >= self.y && y < self.y + self.h as i32
+        x >= self.x
+            && x < self.x + self.w.cast_signed()
+            && y >= self.y
+            && y < self.y + self.h.cast_signed()
     }
 
     fn draw(
@@ -85,7 +88,10 @@ impl Button {
 
         Text::with_alignment(
             label,
-            Point::new(self.x + self.w as i32 / 2, self.y + self.h as i32 / 2 + 4),
+            Point::new(
+                self.x + self.w.cast_signed() / 2,
+                self.y + self.h.cast_signed() / 2 + 4,
+            ),
             MonoTextStyle::new(&FONT_6X10, text_color),
             Alignment::Center,
         )
@@ -193,7 +199,7 @@ fn draw_lamp(
     label: &str,
     color: Rgb565,
 ) -> Result<i32, Box<dyn Error>> {
-    let text_x = right_edge - label.len() as i32 * 6;
+    let text_x = right_edge - i32::try_from(label.len())? * 6;
     let dot_x = text_x - 12;
 
     Circle::new(Point::new(dot_x, 9), 8)
@@ -349,9 +355,13 @@ pub fn clock_strings(unix_secs: i64, tz_offset_hours: i64) -> ClockStrings {
     let local = unix_secs + tz_offset_hours * 3600;
     let days = local.div_euclid(86_400);
     let secs_of_day = local.rem_euclid(86_400);
-    let hour = (secs_of_day / 3600) as u32;
-    let minute = ((secs_of_day % 3600) / 60) as u32;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
     let (_, month, day) = civil_from_days(days);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rem_euclid(7) の結果は0〜6に収まる"
+    )]
     let weekday = WEEKDAY_NAMES[((days + 4).rem_euclid(7)) as usize];
     ClockStrings {
         time: format!("{hour:02}:{minute:02}"),
@@ -361,6 +371,11 @@ pub fn clock_strings(unix_secs: i64, tz_offset_hours: i64) -> ClockStrings {
 
 /// UNIX epochからの日数を(year, month, day)へ変換する(Howard Hinnantの
 /// `civil_from_days`)。UTCオフセットは呼び出し側で適用済みとする。
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "日は1〜31、月は1〜12に収まる"
+)]
 const fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
@@ -430,10 +445,9 @@ const fn is_leap_year(year: i64) -> bool {
 const fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
         2 if is_leap_year(year) => 29,
         2 => 28,
-        // `civil_from_days` からは来ない経路の保険。panicより安全側の30日。
+        // 4・6・9・11月。`civil_from_days` からは来ない範囲外の月もpanicより安全側の30日にする。
         _ => 30,
     }
 }
@@ -467,6 +481,10 @@ pub fn calendar_view(unix_secs: i64, tz_offset_hours: i64) -> CalendarView {
     let days = local.div_euclid(86_400);
     let first_days = days - (i64::from(today.day) - 1);
     // 0=日曜。`clock_strings` と同じ式で、1970-01-01(木曜)=4になる。
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "rem_euclid(7) の結果は0〜6に収まる"
+    )]
     let first_weekday = (first_days + 4).rem_euclid(7) as usize;
     let month_len = days_in_month(today.year, today.month);
     let mut weeks = [[None; 7]; 6];
@@ -493,8 +511,8 @@ const CAL_ROW_H: i32 = 13;
 const CAL_NO_CLOCK_BASELINE: i32 = 112;
 const CAL_WEEKDAY_NAMES: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
 
-const fn calendar_cell_center_x(col: usize) -> i32 {
-    CAL_GRID_LEFT + col as i32 * CAL_COL_W + CAL_COL_W / 2
+const fn calendar_cell_center_x(col: i32) -> i32 {
+    CAL_GRID_LEFT + col * CAL_COL_W + CAL_COL_W / 2
 }
 
 /// Calendar画面の描画。ヘッダー・電源ボタン行・トースト・ロック表示はMainと同じ扱い。
@@ -520,7 +538,7 @@ pub fn draw_calendar(
     .map_err(draw_failed)?;
 
     if let Some(month) = &view.month {
-        for (col, name) in CAL_WEEKDAY_NAMES.iter().enumerate() {
+        for (col, name) in (0..).zip(CAL_WEEKDAY_NAMES.iter()) {
             Text::with_alignment(
                 name,
                 Point::new(calendar_cell_center_x(col), CAL_WEEKDAY_BASELINE),
@@ -530,11 +548,11 @@ pub fn draw_calendar(
             .draw(display)
             .map_err(draw_failed)?;
         }
-        for (row, week) in month.weeks.iter().enumerate() {
-            for (col, cell) in week.iter().enumerate() {
+        for (row, week) in (0..).zip(month.weeks.iter()) {
+            for (col, cell) in (0..).zip(week.iter()) {
                 if let Some(day) = cell {
                     let center_x = calendar_cell_center_x(col);
-                    let row_top = CAL_GRID_TOP + row as i32 * CAL_ROW_H;
+                    let row_top = CAL_GRID_TOP + row * CAL_ROW_H;
                     let is_today = month.today == *day;
                     if is_today {
                         // セル単位の矩形で塗るためフォントのベースライン位置に依存しない。
@@ -582,7 +600,7 @@ fn draw_banner(
     text: &str,
     color: Rgb565,
 ) -> Result<(), Box<dyn Error>> {
-    let top = i32::from(DISPLAY_HEIGHT) - BANNER_HEIGHT as i32;
+    let top = i32::from(DISPLAY_HEIGHT) - BANNER_HEIGHT.cast_signed();
     Rectangle::new(
         Point::new(0, top),
         Size::new(u32::from(DISPLAY_WIDTH), BANNER_HEIGHT),

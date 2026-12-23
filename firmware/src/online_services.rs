@@ -1,8 +1,8 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use online_state::{OnlineEvent, OnlineState};
+use online_state::{OnlineEvent, OnlineState, Services};
 
-use crate::{alexa, app_config::AppConfig, net, settings::RuntimeSettings, telegram};
+use crate::{Shared, alexa, net, telegram};
 
 #[derive(Default)]
 pub(crate) struct OnlineServices {
@@ -13,34 +13,20 @@ pub(crate) struct OnlineServices {
 }
 
 impl OnlineServices {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start_if_connected(
-        &mut self,
-        connected: bool,
-        power_lock: &telegram::PowerLock,
-        operation_lock: &telegram::OperationLock,
-        telegram_state: &Arc<Mutex<telegram::State>>,
-        app_config: &Arc<AppConfig>,
-        settings: &Arc<RuntimeSettings>,
-        https_lock: &telegram::HttpsLock,
-        battery: &telegram::SharedBattery,
-        wake_watch: &telegram::SharedWakeWatch,
-        sleep_watch: &telegram::SharedSleepWatch,
-    ) {
+    pub(crate) fn start_if_connected(&mut self, connected: bool, shared: &Shared) {
         if !connected {
             return;
         }
-        let (_, actions) = OnlineState::from_parts(
-            connected,
-            self.sntp.is_some(),
-            self.notifier.is_some(),
-            self.telegram_started,
-            self.alexa_started,
-        )
+        let (_, actions) = OnlineState::Online(Services {
+            sntp_started: self.sntp.is_some(),
+            notifier_started: self.notifier.is_some(),
+            telegram_started: self.telegram_started,
+            alexa_started: self.alexa_started,
+        })
         .transition(
             OnlineEvent::WifiConnected,
-            telegram::is_configured(app_config.as_ref()),
-            alexa::is_configured(app_config.as_ref()),
+            telegram::is_configured(shared.config.as_ref()),
+            alexa::is_configured(shared.config.as_ref()),
         );
 
         if actions.start_sntp {
@@ -58,28 +44,19 @@ impl OnlineServices {
         if actions.start_notifier {
             // PC状態変化などをUIループから送るための送信専用スレッド。
             self.notifier = telegram::start_notifier(
-                Arc::clone(app_config),
-                Arc::clone(settings),
-                https_lock.clone(),
+                Arc::clone(&shared.config),
+                Arc::clone(&shared.settings),
+                shared.https_lock.clone(),
             );
         }
 
         if actions.start_telegram {
-            let client = telegram::Client::new(
-                Arc::clone(power_lock),
-                operation_lock.clone(),
-                Arc::clone(app_config),
-                Arc::clone(settings),
-                https_lock.clone(),
-                battery.clone(),
-                wake_watch.clone(),
-                sleep_watch.clone(),
-            );
-            let state_handle = Arc::clone(telegram_state);
+            let client = telegram::Client::new(shared);
+            let state_handle = Arc::clone(&shared.telegram_state);
             // long pollingでUIやSTATUS更新を止めないよう、Telegramは専用スレッドで動かす。
             match std::thread::Builder::new()
                 .stack_size(12 * 1024)
-                .spawn(move || client.run(state_handle))
+                .spawn(move || client.run(&state_handle))
             {
                 Ok(_) => {
                     self.telegram_started = true;
@@ -98,14 +75,14 @@ impl OnlineServices {
         }
 
         if actions.start_alexa {
-            let cfg = Arc::clone(app_config);
-            let st = Arc::clone(settings);
-            let pl = Arc::clone(power_lock);
-            let ol = operation_lock.clone();
-            let ww = wake_watch.clone();
+            let cfg = Arc::clone(&shared.config);
+            let st = Arc::clone(&shared.settings);
+            let pl = Arc::clone(&shared.power_lock);
+            let ol = shared.operation_lock.clone();
+            let ww = shared.wake_watch.clone();
             match std::thread::Builder::new()
                 .stack_size(12 * 1024)
-                .spawn(move || crate::alexa::run(cfg, st, pl, ol, ww))
+                .spawn(move || crate::alexa::run(&cfg, &st, &pl, &ol, &ww))
             {
                 Ok(_) => {
                     self.alexa_started = true;
