@@ -8,33 +8,21 @@ use axum::{
     http::{Request, StatusCode},
 };
 use m5stack_pc_bridge::{
-    app_config::AgentConfig,
     firmware::FirmwarePaths,
     server::{router, router_with_firmware_paths},
 };
 use pc_remote_signing::{
-    body_sha256_hex, sign_manifest as sign_manifest_result, sign_request as sign_request_result,
-    verify_manifest_signature,
+    body_sha256_hex, sign_manifest as sign_manifest_result, verify_manifest_signature,
 };
 use serde_json::Value;
 use time::OffsetDateTime;
 use tower::ServiceExt;
 
-const SECRET: &[u8] = b"local-development-secret";
+mod common;
+use common::{SECRET, config, sign_request, signed_get};
+
 const FIRMWARE_BYTES: &[u8] = b"fake-firmware-image-for-ota-phase2";
 const FIRMWARE_VERSION: &str = "0.2.0";
-
-fn sign_request(
-    secret: &[u8],
-    method: &str,
-    path: &str,
-    timestamp: i64,
-    nonce: &str,
-    body: &[u8],
-) -> String {
-    sign_request_result(secret, method, path, timestamp, nonce, body)
-        .expect("test HMAC initialization succeeds")
-}
 
 fn sign_manifest(
     secret: &[u8],
@@ -45,17 +33,6 @@ fn sign_manifest(
 ) -> String {
     sign_manifest_result(secret, version, size, sha256_hex, created_at)
         .expect("test HMAC initialization succeeds")
-}
-
-fn config() -> AgentConfig {
-    AgentConfig {
-        bind: "127.0.0.1:0".to_string(),
-        shared_secret: "local-development-secret".to_string(),
-        allowed_skew_seconds: 60,
-        dry_run: true,
-        telegram_bot_token: None,
-        telegram_chat_id: None,
-    }
 }
 
 fn setup_files(version: Option<&str>) -> (tempfile::TempDir, FirmwarePaths) {
@@ -69,20 +46,6 @@ fn setup_files(version: Option<&str>) -> (tempfile::TempDir, FirmwarePaths) {
         version: dir.path().join("firmware.version"),
     };
     (dir, paths)
-}
-
-fn signed_get(path: &str, nonce: &str) -> Request<Body> {
-    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
-    let signature = sign_request(SECRET, "GET", path, timestamp, nonce, b"");
-
-    Request::builder()
-        .method("GET")
-        .uri(path)
-        .header("x-timestamp", timestamp.to_string())
-        .header("x-nonce", nonce)
-        .header("x-signature", signature)
-        .body(Body::empty())
-        .unwrap()
 }
 
 fn unsigned_get(path: &str) -> Request<Body> {

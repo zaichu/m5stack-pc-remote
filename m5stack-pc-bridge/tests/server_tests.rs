@@ -3,12 +3,10 @@ use axum::{
     http::{Request, StatusCode},
 };
 use m5stack_pc_bridge::{
-    app_config::AgentConfig,
     audit_log,
     power::{PowerAction, accepted_sleep_result},
     server::{PowerExecutor, router, router_with_power},
 };
-use pc_remote_signing::sign_request as sign_request_result;
 use serde_json::Value;
 use std::{
     sync::{
@@ -20,61 +18,14 @@ use std::{
 use time::OffsetDateTime;
 use tower::ServiceExt;
 
+mod common;
+use common::{config, config_nondry, sign_request, signed_post};
+
 /// audit.log の実体を触るテスト同士を直列化する錠。
 /// fail-closed テストでは audit.log の場所へ一時的にディレクトリを置くため、
 /// 同じファイルへ追記する他のテストと並行すると互いを壊す。
 /// リクエスト跨ぎで保持するため、stdではなくtokioのMutexを使う。
 static AUDIT_PATH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn sign_request(
-    secret: &[u8],
-    method: &str,
-    path: &str,
-    timestamp: i64,
-    nonce: &str,
-    body: &[u8],
-) -> String {
-    sign_request_result(secret, method, path, timestamp, nonce, body)
-        .expect("test HMAC initialization succeeds")
-}
-
-fn config() -> AgentConfig {
-    AgentConfig {
-        bind: "127.0.0.1:0".to_string(),
-        shared_secret: "local-development-secret".to_string(),
-        allowed_skew_seconds: 60,
-        dry_run: true,
-        telegram_bot_token: None,
-        telegram_chat_id: None,
-    }
-}
-
-fn config_nondry() -> AgentConfig {
-    AgentConfig {
-        bind: "127.0.0.1:0".to_string(),
-        shared_secret: "local-development-secret".to_string(),
-        allowed_skew_seconds: 60,
-        dry_run: false,
-        telegram_bot_token: None,
-        telegram_chat_id: None,
-    }
-}
-
-fn signed_post(path: &str, nonce: &str, body: &str) -> Request<Body> {
-    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
-    let secret = b"local-development-secret";
-    let signature = sign_request(secret, "POST", path, timestamp, nonce, body.as_bytes());
-
-    Request::builder()
-        .method("POST")
-        .uri(path)
-        .header("content-type", "application/json")
-        .header("x-timestamp", timestamp.to_string())
-        .header("x-nonce", nonce)
-        .header("x-signature", signature)
-        .body(Body::from(body.to_owned()))
-        .unwrap()
-}
 
 #[tokio::test]
 async fn status_returns_online_agent_health() {
