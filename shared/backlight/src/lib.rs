@@ -2,6 +2,15 @@ use core::time::Duration;
 
 pub const SLEEP_TIMEOUT: Duration = Duration::from_secs(60);
 
+pub fn new_press<E>(
+    was_down: &mut bool,
+    reading: Result<Option<(i32, i32)>, E>,
+) -> Option<(i32, i32)> {
+    let point = reading.ok()?;
+    let held = core::mem::replace(was_down, point.is_some());
+    point.filter(|_| !held)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     None,
@@ -29,6 +38,33 @@ pub fn decide(backlight_on: bool, touch_rising_edge: bool, idle_elapsed: Duratio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_touch_needs_a_successful_release_before_confirmation() {
+        let mut down = false;
+        let pressed = Ok::<_, ()>(Some((250, 195)));
+        assert!(new_press(&mut down, pressed).is_some());
+        assert!(new_press(&mut down, Err(())).is_none());
+        assert!(new_press(&mut down, pressed).is_none());
+        assert!(new_press(&mut down, Ok::<_, ()>(None)).is_none());
+        assert!(new_press(&mut down, pressed).is_some());
+        assert!(new_press(&mut down, pressed).is_none());
+    }
+
+    #[test]
+    fn wake_touch_is_consumed_even_if_the_next_read_fails() {
+        let mut down = false;
+        let pressed = Ok::<_, ()>(Some((1, 2)));
+        let wake = new_press(&mut down, pressed);
+        assert_eq!(decide(false, wake.is_some(), Duration::ZERO), Action::Wake);
+        assert!(new_press(&mut down, Err(())).is_none());
+        assert!(new_press(&mut down, pressed).is_none());
+        assert!(new_press(&mut down, Ok::<_, ()>(None)).is_none());
+        assert_eq!(
+            new_press(&mut down, Ok::<_, ()>(Some((3, 4)))),
+            Some((3, 4))
+        );
+    }
 
     #[test]
     fn stays_on_before_timeout() {

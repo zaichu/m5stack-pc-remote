@@ -49,8 +49,7 @@ pub enum State {
     Error,
 }
 
-/// タッチUIとTelegramスレッドからの電源操作を直列化するロック。
-pub type PowerLock = Arc<Mutex<()>>;
+pub type PowerLock = Arc<wake_check::PowerLock>;
 
 /// Telegram HTTPS接続の直列化ロック(Issue #127)。
 ///
@@ -73,17 +72,6 @@ pub type HttpsLock = Arc<Mutex<()>>;
 /// Telegram HTTPSの排他を取る。poisonしていても排他は維持する。
 pub fn lock_https(https_lock: &HttpsLock) -> std::sync::MutexGuard<'_, ()> {
     https_lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// 電源操作の排他を取る。poisonしていても排他は維持する。
-///
-/// `unwrap()` だと無関係なスレッドのpanicでUIループごと落ちる。守っているのは
-/// 値型だけで壊れた状態を引き継ぐ心配がないため `into_inner()` で回復してよい
-/// (このファイルの `lock_*` はすべて同じ扱い)。
-pub fn lock_power(power_lock: &PowerLock) -> std::sync::MutexGuard<'_, ()> {
-    power_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::Shared;
 use crate::app_config::AppConfig;
 use crate::bridge_client::{self, CommandOutcome, PowerAction};
-use crate::telegram::{lock_power, perform_wake};
+use crate::telegram::perform_wake;
 
 pub fn is_configured(config: &AppConfig) -> bool {
     !config.alexa_worker_url.trim().is_empty()
@@ -231,7 +231,10 @@ fn handle_message(shared: &Shared, last: &mut Option<alexa_command::PendingComma
 
 #[cfg(target_os = "espidf")]
 fn execute(shared: &Shared, pending: alexa_command::PendingCommand) {
-    let guard = lock_power(&shared.power_lock);
+    let Some(guard) = shared.power_lock.lock_power() else {
+        println!("alexa: OTA in progress, retry later");
+        return;
+    };
     if shared.operation_lock.is_locked() {
         println!("alexa: locked, skipping");
         return;
