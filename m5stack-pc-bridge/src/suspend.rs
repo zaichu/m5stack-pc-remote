@@ -27,7 +27,7 @@ pub fn suspend() -> anyhow::Result<()> {
             let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
             anyhow::bail!("SetSuspendState failed: GetLastError={err}");
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     {
@@ -58,7 +58,7 @@ fn enable_shutdown_privilege() -> anyhow::Result<()> {
         OpenProcessToken(
             GetCurrentProcess(),
             TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
-            &mut token,
+            &raw mut token,
         )
     };
     // 失敗理由を正しく取るため、判定より前にGetLastErrorを退避する。
@@ -84,7 +84,7 @@ fn grant_enable(token: windows_sys::Win32::Foundation::HANDLE) -> anyhow::Result
         LowPart: 0,
         HighPart: 0,
     };
-    let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_SHUTDOWN_NAME, &mut luid) };
+    let found = unsafe { LookupPrivilegeValueW(std::ptr::null(), SE_SHUTDOWN_NAME, &raw mut luid) };
     let luid_err = unsafe { GetLastError() };
     if found == 0 {
         anyhow::bail!("LookupPrivilegeValueW(SeShutdownPrivilege) failed: GetLastError={luid_err}");
@@ -101,7 +101,7 @@ fn grant_enable(token: windows_sys::Win32::Foundation::HANDLE) -> anyhow::Result
         AdjustTokenPrivileges(
             token,
             0,
-            &privileges,
+            &raw const privileges,
             0,
             std::ptr::null_mut(),
             std::ptr::null_mut(),

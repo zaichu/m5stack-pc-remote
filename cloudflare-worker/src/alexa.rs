@@ -20,8 +20,7 @@ pub fn decide_push_reply(
     speech: AlexaSpeech,
 ) -> AlexaSpeech {
     match (planned, delivered) {
-        (None, _) => speech,
-        (Some(_), true) => speech,
+        (None, _) | (Some(_), true) => speech,
         (Some(_), false) => not_connected_speech(),
     }
 }
@@ -265,7 +264,7 @@ pub fn plan_alexa(
             _ => (None, end_session("何も予約されていません。")),
         },
         Some("AMAZON.NoIntent") => (None, end_session("キャンセルしました。")),
-        Some("AMAZON.CancelIntent") | Some("AMAZON.StopIntent") => {
+        Some("AMAZON.CancelIntent" | "AMAZON.StopIntent") => {
             (None, end_session("わかりました。"))
         }
         Some("AMAZON.HelpIntent") => (

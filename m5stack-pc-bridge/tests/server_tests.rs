@@ -3,6 +3,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use m5stack_pc_bridge::{
+    app_config::AgentConfig,
     audit_log,
     power::{PowerAction, accepted_sleep_result},
     server::{PowerExecutor, router, router_with_power},
@@ -19,7 +20,29 @@ use time::OffsetDateTime;
 use tower::ServiceExt;
 
 mod common;
-use common::{config, config_nondry, sign_request, signed_post};
+use common::{SECRET, config, sign_request};
+
+fn config_nondry() -> AgentConfig {
+    AgentConfig {
+        dry_run: false,
+        ..config()
+    }
+}
+
+fn signed_post(path: &str, nonce: &str, body: &str) -> Request<Body> {
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let signature = sign_request(SECRET, "POST", path, timestamp, nonce, body.as_bytes());
+
+    Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("x-timestamp", timestamp.to_string())
+        .header("x-nonce", nonce)
+        .header("x-signature", signature)
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
 
 /// audit.log の実体を触るテスト同士を直列化する錠。
 /// fail-closed テストでは audit.log の場所へ一時的にディレクトリを置くため、

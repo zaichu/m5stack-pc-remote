@@ -100,6 +100,7 @@ impl SleepWatch {
 
     /// スリープ指示を受け付けたときの更新。bridgeが受理した呼び出し側だけが呼ぶ
     /// (拒否・送信失敗ではPCは起きたままのはずで、後の本物のオフを抑止しない)。
+    #[must_use]
     pub const fn begin(self) -> Self {
         Self {
             phase: SleepPhase::Armed { polls: 0 },

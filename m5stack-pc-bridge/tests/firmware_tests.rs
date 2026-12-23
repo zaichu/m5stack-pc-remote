@@ -19,7 +19,21 @@ use time::OffsetDateTime;
 use tower::ServiceExt;
 
 mod common;
-use common::{SECRET, config, sign_request, signed_get};
+use common::{SECRET, config, sign_request};
+
+fn signed_get(path: &str, nonce: &str) -> Request<Body> {
+    let timestamp = OffsetDateTime::now_utc().unix_timestamp();
+    let signature = sign_request(SECRET, "GET", path, timestamp, nonce, b"");
+
+    Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("x-timestamp", timestamp.to_string())
+        .header("x-nonce", nonce)
+        .header("x-signature", signature)
+        .body(Body::empty())
+        .unwrap()
+}
 
 const FIRMWARE_BYTES: &[u8] = b"fake-firmware-image-for-ota-phase2";
 const FIRMWARE_VERSION: &str = "0.2.0";

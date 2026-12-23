@@ -52,8 +52,7 @@ fn log_line(log_path: &std::path::Path, msg: &str) {
     {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs());
         let _ = writeln!(file, "[{now}] {msg}");
     }
 }

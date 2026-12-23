@@ -67,7 +67,7 @@ def test_mid_list_failure_propagates_through_real_makefile(tmp_path):
     root = tmp_path / "real"
     root.mkdir()
     shutil.copy2(REPO_ROOT / "Makefile", root / "Makefile")
-    for name in ("m5stack-pc-bridge", "firmware", "shared"):
+    for name in ("m5stack-pc-bridge", "cloudflare-worker", "firmware", "shared"):
         (root / name).symlink_to(REPO_ROOT / name, target_is_directory=True)
     makefile = root / "Makefile"
     text = makefile.read_text(encoding="utf-8")

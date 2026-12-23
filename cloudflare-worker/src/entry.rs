@@ -1,5 +1,12 @@
-use crate::*;
+use crate::{
+    ALEXA_PATH, DO_BINDING, DO_NAME, MAX_ALEXA_BODY_BYTES, PUSH_PATH, WsUpgrade, alexa_cert_url_ok,
+    alexa_request_fresh, alexa_response_json, decide_push_reply, decide_ws_upgrade,
+    decode_alexa_signature, is_bearer_authorized, is_skill_allowed, is_ws_auth_valid,
+    leaf_cert_rsa_public_key, parse_alexa_request, parse_leaf_pem, parse_put_body, parse_ws_query,
+    plan_alexa, push_message, verify_alexa_signature, ws_authenticated, ws_auto_response,
+};
 use alexa_command::{AlexaCommand, PUT_PATH, WS_PATH};
+use std::future::{Future, ready};
 use worker::wasm_bindgen::JsValue;
 use worker::{
     Context, DurableObject, Env, Fetch, Method, Request, RequestInit, Response, Result, State, Url,
@@ -18,8 +25,8 @@ pub struct PushHub {
 
 impl DurableObject for PushHub {
     fn new(state: State, env: Env) -> Self {
-        let (ping, pong) = ws_auto_response();
-        if let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new(ping, pong) {
+        let (request, response) = ws_auto_response();
+        if let Ok(pair) = worker::worker_sys::WebSocketRequestResponsePair::new(request, response) {
             state.set_websocket_auto_response(&pair);
         }
         Self { state, env }
@@ -34,26 +41,30 @@ impl DurableObject for PushHub {
         }
     }
 
-    async fn websocket_message(
+    fn websocket_message(
         &self,
         _ws: worker::WebSocket,
         _message: worker::WebSocketIncomingMessage,
-    ) -> Result<()> {
-        Ok(())
+    ) -> impl Future<Output = Result<()>> {
+        ready(Ok(()))
     }
 
-    async fn websocket_close(
+    fn websocket_close(
         &self,
         _ws: worker::WebSocket,
         _code: usize,
         _reason: String,
         _was_clean: bool,
-    ) -> Result<()> {
-        Ok(())
+    ) -> impl Future<Output = Result<()>> {
+        ready(Ok(()))
     }
 
-    async fn websocket_error(&self, _ws: worker::WebSocket, _error: worker::Error) -> Result<()> {
-        Ok(())
+    fn websocket_error(
+        &self,
+        _ws: worker::WebSocket,
+        _error: worker::Error,
+    ) -> impl Future<Output = Result<()>> {
+        ready(Ok(()))
     }
 }
 
@@ -67,9 +78,8 @@ impl PushHub {
             return Response::error("bad request", 400);
         }
         let query = req.url()?.query().unwrap_or_default().to_string();
-        let (timestamp, nonce, signature) = match parse_ws_query(&query) {
-            Some(parts) => parts,
-            None => return Response::error("unauthorized", 401),
+        let Some((timestamp, nonce, signature)) = parse_ws_query(&query) else {
+            return Response::error("unauthorized", 401);
         };
         let secret = self.env.secret(BRIDGE_SECRET_BINDING)?.to_string();
         let signature_ok =
@@ -105,18 +115,16 @@ impl PushHub {
 
     async fn handle_push(&self, req: &mut Request) -> Result<Response> {
         let body = req.text().await?;
-        let value: serde_json::Value = match serde_json::from_str(&body) {
-            Ok(value) => value,
-            Err(_) => return Response::error("bad request", 400),
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+            return Response::error("bad request", 400);
         };
         let command = value
             .get("command")
             .and_then(|entry| entry.as_str())
             .and_then(AlexaCommand::parse);
-        let created_at = value.get("created_at").and_then(|entry| entry.as_i64());
-        let (command, created_at) = match (command, created_at) {
-            (Some(command), Some(created_at)) => (command, created_at),
-            _ => return Response::error("bad request", 400),
+        let created_at = value.get("created_at").and_then(serde_json::Value::as_i64);
+        let (Some(command), Some(created_at)) = (command, created_at) else {
+            return Response::error("bad request", 400);
         };
         let message = push_message(command, created_at);
         let mut count = 0;
@@ -155,7 +163,7 @@ async fn forward_to_push(env: &Env, command: AlexaCommand, created_at: i64) -> R
 }
 
 fn now_unix() -> i64 {
-    (worker::Date::now().as_millis() / 1000) as i64
+    (worker::Date::now().as_millis() / 1000).cast_signed()
 }
 
 #[event(fetch)]
@@ -187,9 +195,8 @@ async fn handle_put(mut req: Request, env: &Env) -> Result<Response> {
         return Response::error("unauthorized", 401);
     }
     let body = req.text().await?;
-    let command = match parse_put_body(body.as_bytes()) {
-        Ok(command) => command,
-        Err(_) => return Response::error("bad request", 400),
+    let Ok(command) = parse_put_body(body.as_bytes()) else {
+        return Response::error("bad request", 400);
     };
     let now = now_unix();
     let _ = forward_to_push(env, command, now).await;
@@ -206,9 +213,8 @@ async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
         .get("signaturecertchainurl")?
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
-    let (signature, cert_url) = match (signature, cert_url) {
-        (Some(signature), Some(cert_url)) => (signature, cert_url),
-        _ => return Response::error("bad request", 400),
+    let (Some(signature), Some(cert_url)) = (signature, cert_url) else {
+        return Response::error("bad request", 400);
     };
     if !alexa_cert_url_ok(&cert_url) {
         return Response::error("bad request", 400);
@@ -217,9 +223,8 @@ async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
     if body.len() > MAX_ALEXA_BODY_BYTES {
         return Response::error("bad request", 400);
     }
-    let view = match parse_alexa_request(body.as_bytes()) {
-        Ok(view) => view,
-        Err(_) => return Response::error("bad request", 400),
+    let Ok(view) = parse_alexa_request(body.as_bytes()) else {
+        return Response::error("bad request", 400);
     };
     let now = now_unix();
     if !alexa_request_fresh(&view.timestamp, now) {
@@ -257,9 +262,8 @@ async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
 }
 
 async fn fetch_leaf_cert(cert_url: &str) -> Result<Option<Vec<u8>>> {
-    let parsed = match Url::parse(cert_url) {
-        Ok(url) => url,
-        Err(_) => return Ok(None),
+    let Ok(parsed) = Url::parse(cert_url) else {
+        return Ok(None);
     };
     let text = Fetch::Url(parsed).send().await?.text().await?;
     Ok(parse_leaf_pem(&text))

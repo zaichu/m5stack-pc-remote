@@ -358,7 +358,7 @@ fn split_version(version: &str) -> Option<([u64; 3], &str)> {
     let (numeric, suffix) = version.split_at(numeric_len);
     let mut parts = [0u64; 3];
     let mut iter = numeric.split('.');
-    for slot in parts.iter_mut() {
+    for slot in &mut parts {
         let part = iter.next()?;
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
@@ -474,6 +474,7 @@ mod alert_throttle_tests {
         let interval = Duration::from_secs(3600);
         let mut throttle = AlertThrottle::new(3, interval);
         let start = Instant::now();
+        let just_before = start + Duration::from_secs(3599);
 
         for _ in 0..2 {
             assert_eq!(throttle.record(start), None);
@@ -482,10 +483,7 @@ mod alert_throttle_tests {
 
         // 間隔内は閾値へ再到達しても鳴らさない。
         for _ in 0..6 {
-            assert_eq!(
-                throttle.record(start + interval - Duration::from_secs(1)),
-                None
-            );
+            assert_eq!(throttle.record(just_before), None);
         }
         // 間隔を過ぎれば、たまっていた件数をまとめて返す。
         assert_eq!(throttle.record(start + interval), Some(7));

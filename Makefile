@@ -15,6 +15,7 @@ SHARED_CRATES := alexa-command backlight battery battery-read calendar-update co
 
 fmt:
 	cargo fmt --manifest-path m5stack-pc-bridge/Cargo.toml
+	cargo fmt --manifest-path cloudflare-worker/Cargo.toml
 	cargo fmt --manifest-path firmware/Cargo.toml
 	cargo fmt --manifest-path firmware/partition-defaults/Cargo.toml
 	for c in $(SHARED_CRATES); do \
@@ -23,6 +24,7 @@ fmt:
 
 fmt-check:
 	cargo fmt --manifest-path m5stack-pc-bridge/Cargo.toml --check
+	cargo fmt --manifest-path cloudflare-worker/Cargo.toml --check
 	cargo fmt --manifest-path firmware/Cargo.toml --check
 	cargo fmt --manifest-path firmware/partition-defaults/Cargo.toml --check
 	for c in $(SHARED_CRATES); do \
@@ -31,12 +33,16 @@ fmt-check:
 
 clippy:
 	cargo clippy --manifest-path m5stack-pc-bridge/Cargo.toml --all-targets -- -D warnings
+	cargo clippy --manifest-path cloudflare-worker/Cargo.toml --all-targets -- -D warnings
+	# Workers 本体(entry.rs)は wasm32 でだけコンパイルされる。dev-dependencies は wasm32 に対応しないため lib のみ。
+	cargo clippy --manifest-path cloudflare-worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
 	for c in $(SHARED_CRATES); do \
 		cargo clippy --manifest-path shared/$$c/Cargo.toml --all-targets -- -D warnings || exit 1; \
 	done
 
 test:
 	cargo test --manifest-path m5stack-pc-bridge/Cargo.toml
+	cargo test --manifest-path cloudflare-worker/Cargo.toml
 	# shared/*はfirmwareとbridgeが参照するpath依存crateで、bridge側の
 	# cargo testでは走らないため、明示的に実行する必要がある。
 	for c in $(SHARED_CRATES); do \
@@ -57,6 +63,7 @@ pytest-scripts:
 # Xtensa toolchainが無くビルドされないため含めない。
 print-workspaces:
 	@echo "m5stack-pc-bridge"
+	@echo "cloudflare-worker"
 	@for c in $(SHARED_CRATES); do echo "shared/$$c"; done
 
 print-shared-crates:

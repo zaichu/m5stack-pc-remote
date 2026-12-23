@@ -77,7 +77,10 @@ impl NonceStore {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "署名対象のヘッダと本文は互いに独立した入力で、呼び出し元がリクエストから個別に取り出す"
+)]
 pub fn verify_request(
     config: &AuthConfig,
     nonces: &NonceStore,

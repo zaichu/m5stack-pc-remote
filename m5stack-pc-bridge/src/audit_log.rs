@@ -181,7 +181,7 @@ mod tests {
 
         let err = rotate_if_too_large(&target).unwrap_err();
 
-        assert!(!err.to_string().is_empty());
+        assert_ne!(err.to_string(), "");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
