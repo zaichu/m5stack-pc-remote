@@ -14,6 +14,60 @@ pub use firmware_notice::{FirmwareCheckSchedule, FirmwareNotice, firmware_availa
 /// STATUS_INTERVAL(10秒)×2回なので、20秒続いた変化だけを通知する。
 pub const STABLE_POLLS: u8 = 2;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StableChange {
+    pub confirmed: Option<bool>,
+    pub streak: u8,
+}
+
+impl StableChange {
+    pub const fn new() -> Self {
+        Self {
+            confirmed: None,
+            streak: 0,
+        }
+    }
+
+    pub const fn poll(self, observed: bool, threshold: u8) -> (Self, bool) {
+        match self.confirmed {
+            None => (
+                Self {
+                    confirmed: Some(observed),
+                    streak: self.streak,
+                },
+                false,
+            ),
+            Some(prev) if prev == observed => (
+                Self {
+                    confirmed: Some(prev),
+                    streak: 0,
+                },
+                false,
+            ),
+            Some(prev) => {
+                let streak = self.streak.saturating_add(1);
+                if streak >= threshold {
+                    (
+                        Self {
+                            confirmed: Some(observed),
+                            streak: 0,
+                        },
+                        true,
+                    )
+                } else {
+                    (
+                        Self {
+                            confirmed: Some(prev),
+                            streak,
+                        },
+                        false,
+                    )
+                }
+            }
+        }
+    }
+}
+
 /// PC状態の安定通知の状態。最初の観測は通知せず基準値として取り込む
 /// (そうしないと再起動のたびに通知が飛ぶ)。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,44 +110,18 @@ impl StableNotify {
                 false,
             );
         }
-        match self.notified_online {
-            // 最初の観測は通知せず基準値として取り込む。
-            None => (
-                Self {
-                    notified_online: Some(now_online),
-                    notify_streak: self.notify_streak,
-                },
-                false,
-            ),
-            // 変化なし: 連続カウントを捨てる(瞬断や短い揺れはここで消える)。
-            Some(prev) if prev == now_online => (
-                Self {
-                    notified_online: Some(prev),
-                    notify_streak: 0,
-                },
-                false,
-            ),
-            Some(prev) => {
-                let notify_streak = self.notify_streak.saturating_add(1);
-                if notify_streak >= STABLE_POLLS {
-                    (
-                        Self {
-                            notified_online: Some(now_online),
-                            notify_streak: 0,
-                        },
-                        true,
-                    )
-                } else {
-                    (
-                        Self {
-                            notified_online: Some(prev),
-                            notify_streak,
-                        },
-                        false,
-                    )
-                }
-            }
+        let (next, notify) = StableChange {
+            confirmed: self.notified_online,
+            streak: self.notify_streak,
         }
+        .poll(now_online, STABLE_POLLS);
+        (
+            Self {
+                notified_online: next.confirmed,
+                notify_streak: next.streak,
+            },
+            notify,
+        )
     }
 }
 
@@ -105,6 +133,39 @@ mod tests {
     fn stable_polls_is_two() {
         // 10秒周期×2回=約20秒。短くすると瞬断で誤通知、長くすると気づきが遅れる。
         assert_eq!(STABLE_POLLS, 2);
+    }
+
+    #[test]
+    fn stable_change_uses_given_threshold() {
+        let mut state = StableChange::new();
+        let (next, notify) = state.poll(true, 5);
+        state = next;
+        assert!(!notify);
+        for _ in 0..4 {
+            let (next, notify) = state.poll(false, 5);
+            state = next;
+            assert!(!notify);
+        }
+        let (next, notify) = state.poll(false, 5);
+        assert!(notify);
+        assert_eq!(next.confirmed, Some(false));
+        assert_eq!(next.streak, 0);
+        assert!(!next.poll(false, 5).1);
+    }
+
+    #[test]
+    fn stable_change_resets_on_return_to_baseline() {
+        let mut state = StableChange::new().poll(false, 5).0;
+        for _ in 0..3 {
+            state = state.poll(true, 5).0;
+        }
+        let (next, notify) = state.poll(false, 5);
+        assert!(!notify);
+        assert_eq!(next.confirmed, Some(false));
+        assert_eq!(next.streak, 0);
+        let (next, notify) = next.poll(true, 5);
+        assert!(!notify);
+        assert_eq!(next.streak, 1);
     }
 
     #[test]

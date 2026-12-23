@@ -125,44 +125,18 @@ impl PowerNotify {
     /// 今回の給電観測(`powered`)を与え、次の内部状態と通知要否を返す。
     /// 通知は1回の変化につき1回だけ(バッテリー駆動中は電力が有限なため繰り返さない)。
     pub const fn poll(self, observed: bool) -> (Self, bool) {
-        match self.notified {
-            // 最初の観測は通知せず基準値として取り込む。
-            None => (
-                Self {
-                    notified: Some(observed),
-                    streak: 0,
-                },
-                false,
-            ),
-            // 変化なし: 連続カウントを捨てる(一瞬の接触不良はここで消える)。
-            Some(prev) if prev == observed => (
-                Self {
-                    notified: Some(prev),
-                    streak: 0,
-                },
-                false,
-            ),
-            Some(prev) => {
-                let streak = self.streak.saturating_add(1);
-                if streak >= POWER_NOTIFY_STABLE_POLLS {
-                    (
-                        Self {
-                            notified: Some(observed),
-                            streak: 0,
-                        },
-                        true,
-                    )
-                } else {
-                    (
-                        Self {
-                            notified: Some(prev),
-                            streak,
-                        },
-                        false,
-                    )
-                }
-            }
+        let (next, notify) = notify_stable::StableChange {
+            confirmed: self.notified,
+            streak: self.streak,
         }
+        .poll(observed, POWER_NOTIFY_STABLE_POLLS);
+        (
+            Self {
+                notified: next.confirmed,
+                streak: next.streak,
+            },
+            notify,
+        )
     }
 }
 
