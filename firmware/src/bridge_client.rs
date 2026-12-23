@@ -135,7 +135,7 @@ pub fn send_command(
     pc_ip_address: &str,
 ) -> CommandOutcome {
     match post_command(action, config, pc_ip_address) {
-        Ok(code) if is_accepted(code) => CommandOutcome::Accepted,
+        Ok(code) if online_state::bridge_response_accepted(code) => CommandOutcome::Accepted,
         Ok(code) => CommandOutcome::Rejected(code),
         Err(e) => CommandOutcome::Failed(e),
     }
@@ -188,11 +188,6 @@ fn post_command(
     Ok(status)
 }
 
-/// m5stack-pc-bridgeがコマンドを受理した場合にtrue。
-fn is_accepted(status: u16) -> bool {
-    (200..300).contains(&status)
-}
-
 /// bridgeの `GET /status` に接続し、操作サービスが応答しているかを返す(Issue #183)。
 ///
 /// 接続失敗・タイムアウト・2xx以外・上限超過・解釈不能のいずれでも `false`
@@ -211,7 +206,7 @@ pub fn check_bridge_online(config: &AppConfig, pc_ip_address: &str) -> bool {
         })?);
         let request = client.request(Method::Get, &url, &[])?;
         let mut response = request.submit()?;
-        if !is_accepted(response.status()) {
+        if !online_state::bridge_response_accepted(response.status()) {
             return Ok(false);
         }
 

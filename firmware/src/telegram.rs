@@ -149,10 +149,9 @@ pub fn begin_wake_watch(wake_watch: &SharedWakeWatch, pc_online: bool) {
 pub(crate) fn perform_wake(
     pc_mac_address: &str,
     settings: &RuntimeSettings,
-    power_lock: &PowerLock,
+    guard: std::sync::MutexGuard<'_, ()>,
     wake_watch: &SharedWakeWatch,
 ) -> bool {
-    let guard = lock_power(power_lock);
     if let Err(e) = net::send_wake_on_lan(pc_mac_address, settings.wol_port()) {
         println!("WOL failed: {e}");
         return false;

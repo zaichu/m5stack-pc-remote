@@ -243,6 +243,10 @@ mod tests {
 /// 認証付きの別エンドポイントが要る。**
 pub const BRIDGE_STATUS_PATH: &str = "/status";
 
+pub fn bridge_response_accepted(status: u16) -> bool {
+    (200..300).contains(&status)
+}
+
 /// `agent_online` がJSONの `true` のときだけtrueを返す。不正JSON・キー欠落・
 /// 想定外の型・空本文はすべてfalse(解釈不能を「応答あり」へ倒さない)。
 pub fn bridge_status_online(body: &[u8]) -> bool {
@@ -375,7 +379,15 @@ pub fn status_message_html(
 
 #[cfg(test)]
 mod bridge_status_tests {
-    use super::{BRIDGE_STATUS_PATH, bridge_status_online};
+    use super::{BRIDGE_STATUS_PATH, bridge_response_accepted, bridge_status_online};
+
+    #[test]
+    fn accepts_only_2xx_responses() {
+        assert!(!bridge_response_accepted(199));
+        assert!(bridge_response_accepted(200));
+        assert!(bridge_response_accepted(299));
+        assert!(!bridge_response_accepted(300));
+    }
 
     #[test]
     fn status_path_is_slash_status() {
