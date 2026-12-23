@@ -1,11 +1,6 @@
-//! Wi-Fi接続とオンラインサービス(SNTP・通知・Telegram polling)の起動状態の遷移。
+//! Wi-Fi接続とオンラインサービス(SNTP・通知・Telegram polling・Alexa)の起動状態の遷移。
 //! `firmware` はESP32専用でhostビルドできないため、副作用のない判定だけを分離して
 //! hostでテストする(`shared/*` 共通の方針)。
-//!
-//! 呼び出し側(`firmware/src/main.rs`)は `Option`/`bool` の実ハンドルを持ち続け、
-//! 判定が必要なときに `OnlineState::from_parts` で状態を組み立てて `transition`
-//! へ渡す。Wi-Fiの再接続・SNTPの開始・Telegramスレッドの起動といった副作用は
-//! すべて呼び出し側に残し、このcrateは「次に何をすべきか」だけを返す。
 //!
 //! NTP未同期でも開始要求自体は止めない。電源操作の送信側が未同期の時計を拒否する
 //! 挙動(`bridge_client` の時刻検査)はこのcrateの外にあり、変えていない。
@@ -16,9 +11,10 @@ pub struct Services {
     pub sntp_started: bool,
     pub notifier_started: bool,
     pub telegram_started: bool,
+    pub alexa_started: bool,
 }
 
-/// Wi-Fi・SNTP・通知・Telegramの起動状態を1つにまとめた型。
+/// Wi-Fi・SNTP・通知・Telegram・Alexaの起動状態を1つにまとめた型。
 /// 切断しても起動済みサービスは止めないため、両バリアントが `Services` を持つ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OnlineState {
@@ -39,6 +35,7 @@ pub struct OnlineActions {
     pub start_sntp: bool,
     pub start_notifier: bool,
     pub start_telegram: bool,
+    pub start_alexa: bool,
 }
 
 impl OnlineActions {
@@ -58,11 +55,13 @@ impl OnlineState {
         sntp_started: bool,
         notifier_started: bool,
         telegram_started: bool,
+        alexa_started: bool,
     ) -> Self {
         let services = Services {
             sntp_started,
             notifier_started,
             telegram_started,
+            alexa_started,
         };
         if wifi_connected {
             Self::Online(services)
@@ -90,6 +89,7 @@ impl OnlineState {
         self,
         event: OnlineEvent,
         telegram_configured: bool,
+        alexa_configured: bool,
     ) -> (Self, OnlineActions) {
         match event {
             OnlineEvent::WifiConnected => {
@@ -98,6 +98,7 @@ impl OnlineState {
                     start_sntp: !services.sntp_started,
                     start_notifier: !services.notifier_started,
                     start_telegram: !services.telegram_started && telegram_configured,
+                    start_alexa: !services.alexa_started && alexa_configured,
                 };
                 (Self::Online(services), actions)
             }
@@ -117,13 +118,40 @@ mod tests {
             sntp_started: true,
             notifier_started: true,
             telegram_started: true,
+            alexa_started: true,
         }
     }
 
     #[test]
+    fn alexa_retries_failed_start_until_success() {
+        let offline = OnlineState::from_parts(false, true, true, true, false);
+        let (_, actions) = offline.transition(OnlineEvent::WifiDisconnected, true, true);
+        assert_eq!(actions, OnlineActions::none());
+
+        let (online, actions) = offline.transition(OnlineEvent::WifiConnected, true, true);
+        assert!(actions.start_alexa);
+        let (_, retry) = online.transition(OnlineEvent::WifiConnected, true, true);
+        assert_eq!(retry, actions);
+
+        let started = OnlineState::from_parts(true, true, true, true, true);
+        let (offline, _) = started.transition(OnlineEvent::WifiDisconnected, true, true);
+        let (_, actions) = offline.transition(OnlineEvent::WifiConnected, true, true);
+        assert_eq!(actions, OnlineActions::none());
+    }
+
+    #[test]
+    fn unconfigured_alexa_is_not_requested() {
+        let (_, actions) =
+            OnlineState::initial().transition(OnlineEvent::WifiConnected, true, false);
+        assert!(actions.start_telegram);
+        assert!(!actions.start_alexa);
+    }
+
+    #[test]
     fn offline_to_online_requests_all_starts() {
-        // 未接続→接続の初回は3つとも開始要求する。
-        let (next, actions) = OnlineState::initial().transition(OnlineEvent::WifiConnected, true);
+        // 未接続→接続の初回はすべて開始要求する。
+        let (next, actions) =
+            OnlineState::initial().transition(OnlineEvent::WifiConnected, true, true);
         assert_eq!(next, OnlineState::Online(Services::default()));
         assert_eq!(
             actions,
@@ -131,6 +159,7 @@ mod tests {
                 start_sntp: true,
                 start_notifier: true,
                 start_telegram: true,
+                start_alexa: true,
             }
         );
         assert!(next.is_online());
@@ -139,7 +168,8 @@ mod tests {
     #[test]
     fn offline_to_online_without_telegram_config_skips_telegram() {
         // Telegram未設定では他だけ開始し、pollingスレッドを作らない。
-        let (next, actions) = OnlineState::initial().transition(OnlineEvent::WifiConnected, false);
+        let (next, actions) =
+            OnlineState::initial().transition(OnlineEvent::WifiConnected, false, true);
         assert!(next.is_online());
         assert!(actions.start_sntp);
         assert!(actions.start_notifier);
@@ -149,12 +179,13 @@ mod tests {
     #[test]
     fn connected_poll_retries_only_failed_starts() {
         // 接続中の再判定は冪等。SNTP開始に失敗していた分だけ再試行する。
-        let state = OnlineState::from_parts(true, false, true, true);
-        let (next, actions) = state.transition(OnlineEvent::WifiConnected, true);
+        let state = OnlineState::from_parts(true, false, true, true, true);
+        let (next, actions) = state.transition(OnlineEvent::WifiConnected, true, true);
         assert_eq!(next, state);
         assert!(actions.start_sntp);
         assert!(!actions.start_notifier);
         assert!(!actions.start_telegram);
+        assert!(!actions.start_alexa);
     }
 
     #[test]
@@ -162,7 +193,7 @@ mod tests {
         // 起動済みのTelegramは設定の有無に関わらず再起動を要求しない。
         for configured in [false, true] {
             let state = OnlineState::Online(full_services());
-            let (next, actions) = state.transition(OnlineEvent::WifiConnected, configured);
+            let (next, actions) = state.transition(OnlineEvent::WifiConnected, configured, true);
             assert_eq!(next, state);
             assert_eq!(actions, OnlineActions::none());
         }
@@ -171,8 +202,11 @@ mod tests {
     #[test]
     fn disconnect_keeps_services_without_actions() {
         // 接続→切断では何も要求せず、起動済み flags を保持する。
-        let (next, actions) =
-            OnlineState::Online(full_services()).transition(OnlineEvent::WifiDisconnected, true);
+        let (next, actions) = OnlineState::Online(full_services()).transition(
+            OnlineEvent::WifiDisconnected,
+            true,
+            true,
+        );
         assert_eq!(next, OnlineState::Offline(full_services()));
         assert_eq!(actions, OnlineActions::none());
         assert!(!next.is_online());
@@ -181,8 +215,11 @@ mod tests {
     #[test]
     fn reconnect_does_not_restart_services() {
         // 切断→再接続では再起動を要求しない(起動済み flags が残っているため)。
-        let (next, actions) =
-            OnlineState::Offline(full_services()).transition(OnlineEvent::WifiConnected, true);
+        let (next, actions) = OnlineState::Offline(full_services()).transition(
+            OnlineEvent::WifiConnected,
+            true,
+            true,
+        );
         assert_eq!(next, OnlineState::Online(full_services()));
         assert_eq!(actions, OnlineActions::none());
     }
@@ -191,7 +228,7 @@ mod tests {
     fn repeated_disconnect_is_stable() {
         // 未接続のままの切断通知では状態も動作も変わらない。
         let (next, actions) =
-            OnlineState::initial().transition(OnlineEvent::WifiDisconnected, true);
+            OnlineState::initial().transition(OnlineEvent::WifiDisconnected, true, true);
         assert_eq!(next, OnlineState::initial());
         assert_eq!(actions, OnlineActions::none());
     }
@@ -201,14 +238,15 @@ mod tests {
         // NTP同期状態は遷移の入力にない。未同期でもSNTP開始だけは要求し、
         // 同期待ちでUIループを止めない。電源操作の拒否は送信側(`bridge_client`
         // の時刻検査)が担い、このcrateは触らない。
-        let (_, actions) = OnlineState::initial().transition(OnlineEvent::WifiConnected, true);
+        let (_, actions) =
+            OnlineState::initial().transition(OnlineEvent::WifiConnected, true, true);
         assert!(actions.start_sntp);
     }
 
     #[test]
     fn from_parts_round_trips_flags() {
         // 呼び出し側の実ハンドルとの対応がずれていないこと。
-        let state = OnlineState::from_parts(false, true, false, true);
+        let state = OnlineState::from_parts(false, true, false, true, false);
         assert!(!state.is_online());
         assert_eq!(
             state.services(),
@@ -216,9 +254,10 @@ mod tests {
                 sntp_started: true,
                 notifier_started: false,
                 telegram_started: true,
+                alexa_started: false,
             }
         );
-        let state = OnlineState::from_parts(true, false, false, false);
+        let state = OnlineState::from_parts(true, false, false, false, false);
         assert!(state.is_online());
         assert_eq!(state.services(), Services::default());
     }
