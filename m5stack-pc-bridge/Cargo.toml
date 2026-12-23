@@ -33,8 +33,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 [target.'cfg(windows)'.dependencies]
 tokio = { version = "1.39", features = ["sync"] }
 windows-service = "0.8"
-# スリープ実行(`src/suspend.rs` の SetSuspendState と SeShutdownPrivilege 付与)と
-# suspend_test診断バイナリで使う。ホスト側のbuildには影響しない。
+# スリープ実行(`src/suspend.rs` の SetSuspendState と SeShutdownPrivilege 付与)で使う。
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Security",

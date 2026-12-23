@@ -1,5 +1,48 @@
 use m5stack_pc_bridge::app_config::AgentConfig;
 
+fn print_bind_port(bind: &str) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bridge config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "# bind = \"127.0.0.1:18080\"\nbind = {bind}\nshared_secret = '{}'\n",
+            "dummy".repeat(8)
+        ),
+    )
+    .unwrap();
+    std::process::Command::new(env!("CARGO_BIN_EXE_m5stack-pc-bridge"))
+        .args(["--print-bind-port", "--config"])
+        .arg(path)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn prints_only_the_configured_port_for_installation() {
+    for (bind, port) in [("'127.0.0.1:19000'", 19000), ("\"[::1]:19001\"", 19001)] {
+        let output = print_bind_port(bind);
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim()
+                .parse::<u16>(),
+            Ok(port)
+        );
+    }
+}
+
+#[test]
+fn invalid_install_config_returns_no_port_or_secret() {
+    for bind in ["'invalid'", "'127.0.0.1:65536'", "'unterminated"] {
+        let output = print_bind_port(bind);
+        assert!(!output.status.success());
+        assert_eq!(output.stdout.as_slice(), b"");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("dummy"));
+    }
+}
+
 #[test]
 fn loads_minimal_toml_config() {
     let input = r#"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+mapfile -t inputs < "$(dirname "${BASH_SOURCE[0]}")/firmware-inputs.txt"
 repo_root="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 cd "$repo_root"
 
@@ -15,7 +16,7 @@ fi
 # gitにパス指定で絞って差分の有無だけを見る。--name-onlyの出力を
 # 自前で照合するとcore.quotePathの既定(true)で非ASCII名が引用符付きに
 # なり、すり抜ける。
-if git diff --quiet "$base" HEAD -- firmware/src firmware/Cargo.toml firmware/sdkconfig.defaults firmware/build.rs; then
+if git --glob-pathspecs diff --quiet "$base" HEAD -- "${inputs[@]}"; then
   echo "FIRMWARE-VERSION OK: firmwareに変更なし"
   exit 0
 fi

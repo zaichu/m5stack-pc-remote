@@ -1,5 +1,9 @@
+import os
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "check-firmware-version.sh"
@@ -33,7 +37,8 @@ def _init_repo(root: Path, version: str = "0.18.3") -> Path:
         BASE_CARGO_TOML.replace("0.18.3", version), encoding="utf-8"
     )
     (fw_src / "main.rs").write_text("fn main() {}\n", encoding="utf-8")
-    _git(root, "add", ".")
+    (root / "firmware/sdkconfig.defaults").write_text("CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y\n")
+    _git(root, "add", "firmware")
     _git(root, "commit", "-m", "base")
     return root
 
@@ -45,8 +50,6 @@ def _set_version(root: Path, version: str) -> None:
 
 
 def _run(root: Path) -> subprocess.CompletedProcess[str]:
-    import os
-
     env = dict(os.environ)
     env["REPO_ROOT"] = str(root)
     env["FIRMWARE_VERSION_BASE"] = "main"
@@ -57,6 +60,55 @@ def _run(root: Path) -> subprocess.CompletedProcess[str]:
         env=env,
         cwd=str(REPO_ROOT),
     )
+
+
+@pytest.mark.parametrize(
+    ("path", "affects_build"),
+    [
+        ("shared/notify-stable/src/lib.rs", True),
+        ("shared/notify-stable/Cargo.toml", True),
+        ("firmware/build.rs", True),
+        ("firmware/config_keys.toml", True),
+        ("firmware/sdkconfig.defaults", True),
+        ("firmware/partitions.csv", True),
+        ("firmware/partition-defaults/build.rs", True),
+        ("firmware/Cargo.lock", True),
+        ("shared/notify-stable/Cargo.lock", False),
+        ("shared/notify-stable/tests/firmware_notice.rs", False),
+        ("shared/notify-stable/README.md", False),
+        ("firmware/README.md", False),
+    ],
+)
+def test_version_and_package_check_the_same_inputs(tmp_path, path, affects_build):
+    root = _init_repo(tmp_path / "repo")
+    _git(root, "checkout", "-b", "feature")
+    elf = root / "firmware/target/xtensa-esp32-espidf/release/m5remote-rust"
+    elf.parent.mkdir(parents=True)
+    elf.write_text("0.18.3\n")
+    changed = root / path
+    changed.parent.mkdir(parents=True, exist_ok=True)
+    with changed.open("a") as file:
+        file.write("# change\n")
+    os.utime(changed, (elf.stat().st_mtime + 10,) * 2)
+    _git(root, "add", path)
+    _git(root, "commit", "-m", "change without bump")
+
+    scripts = root / "scripts"
+    scripts.mkdir()
+    for name in ("package-firmware.sh", "firmware-inputs.txt"):
+        shutil.copy(REPO_ROOT / "scripts" / name, scripts)
+    espflash = root / "espflash"
+    espflash.write_text('#!/bin/bash\nprintf "\\351" > "${!#}"\n')
+    espflash.chmod(0o755)
+    package = subprocess.run(
+        ["bash", str(scripts / "package-firmware.sh")],
+        env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+    )
+    version = _run(root)
+    assert (version.returncode != 0) == affects_build, version.stderr
+    assert (package.returncode != 0) == affects_build, package.stderr
 
 
 def test_bumped_passes(tmp_path):

@@ -91,9 +91,12 @@ def load_secret(path, keys):
     except (OSError, tomllib.TOMLDecodeError):
         return None, None
     for key in keys:
-        value = table.get(key)
+        if key not in table:
+            continue
+        value = table[key]
         if isinstance(value, str) and value:
             return value, key
+        return None, None
     return None, None
 
 

@@ -50,16 +50,16 @@ fi
 # 配信物とソースが対応しないものを出さないための検査なので、下のdirtyツリー検査と
 # 同じくここで止める。
 
-# 1) ELFがソースより古ければビルド忘れ。target/はビルド成果物なので除外する。
-if [[ -n "$(find "$firmware_dir/Cargo.toml" "$firmware_dir/Cargo.lock" \
-  "$firmware_dir/src" "$repo_root/shared" \
-  \( -type d -name target -prune \) -o \
-  \( -type f -newer "$elf" -print -quit \) 2>/dev/null)" ]]; then
-  echo "ERROR: $elf がソースより古いです。ビルドを忘れています。" >&2
-  echo "  先に次を実行してください:" >&2
-  echo "    cd firmware && cargo +esp build --release --target $target" >&2
-  exit 1
-fi
+# 1) 版上げ検査の Git glob と同じように ** でサブディレクトリも調べる。
+shopt -s globstar nullglob
+while IFS= read -r pattern; do
+  for input in "$repo_root"/$pattern; do
+    if [[ "$input" -nt "$elf" ]]; then
+      echo "ERROR: $elf が $input より古いです。先に make firmware-build を実行してください。" >&2
+      exit 1
+    fi
+  done
+done < "$repo_root/scripts/firmware-inputs.txt"
 
 # 2) ELFに埋まっている version が Cargo.toml と一致するか。
 # `env!("CARGO_PKG_VERSION")` はrodataへ入るのでELF内に必ず現れる。

@@ -1,0 +1,16 @@
+firmware/src/**/*.rs
+firmware/Cargo.toml
+firmware/Cargo.lock
+firmware/.cargo/config.toml
+firmware/rust-toolchain.toml
+firmware/build.rs
+firmware/config_keys.toml
+firmware/config.toml
+firmware/sdkconfig.defaults
+firmware/partitions.csv
+firmware/partition-defaults/Cargo.toml
+firmware/partition-defaults/build.rs
+firmware/partition-defaults/src/**/*.rs
+shared/*/Cargo.toml
+shared/*/build.rs
+shared/*/src/**/*.rs

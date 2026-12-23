@@ -34,12 +34,25 @@ pub struct Cli {
     /// 設定ファイルのパス。
     #[arg(long, env = "M5STACK_PC_BRIDGE_CONFIG")]
     pub config: Option<std::path::PathBuf>,
+    /// 設定を検証し、待受ポートだけを表示して終了する。
+    #[arg(long)]
+    pub print_bind_port: bool,
 }
 
 impl Cli {
     /// `cli > env` の優先度は clap の `env` 属性が解決済み。未指定なら既定パスを返す。
     pub fn config_path(self) -> std::path::PathBuf {
         self.config.unwrap_or_else(default_config_path)
+    }
+
+    pub fn foreground_config(self) -> anyhow::Result<Option<app_config::AgentConfig>> {
+        let print_port = self.print_bind_port;
+        let config = load_config(self.config_path())?;
+        if print_port {
+            println!("{}", config.bind.parse::<std::net::SocketAddr>()?.port());
+            return Ok(None);
+        }
+        Ok(Some(config))
     }
 }
 

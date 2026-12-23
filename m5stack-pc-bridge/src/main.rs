@@ -15,7 +15,8 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
 
-    let args = Cli::parse();
-    let config = m5stack_pc_bridge::load_config(args.config_path())?;
+    let Some(config) = Cli::parse().foreground_config()? else {
+        return Ok(());
+    };
     server::serve(config).await
 }
