@@ -63,6 +63,14 @@ pub fn validate_wol_port(input: &str) -> Result<u16, String> {
     validate_port(input.trim())
 }
 
+pub const fn is_valid_port(port: u16) -> bool {
+    port != 0
+}
+
+pub const fn is_valid_telegram_timeout_secs(seconds: u64) -> bool {
+    seconds > 0 && seconds <= i64::MAX as u64
+}
+
 /// `timezone_offset_hours` の有効範囲(両端含む)。実在するUTCオフセットは
 /// UTC-12〜UTC+14。
 pub const TIMEZONE_OFFSET_MIN_HOURS: i64 = -12;
@@ -163,7 +171,7 @@ fn validate_port(input: &str) -> Result<u16, String> {
     let port: u16 = input
         .parse()
         .map_err(|_| format!("`{input}` はport番号(1-65535)ではありません"))?;
-    if port == 0 {
+    if !is_valid_port(port) {
         return Err("portは1以上を指定してください".to_string());
     }
     Ok(port)
@@ -299,6 +307,23 @@ mod tests {
         assert!(validate_wol_port("-1").is_err(), "負数");
         assert!(validate_wol_port("nine").is_err(), "数値でない");
         assert!(validate_wol_port("").is_err(), "空文字");
+    }
+
+    #[test]
+    fn nvs_ports_exclude_zero_except_for_status_default() {
+        assert!(!is_valid_port(0));
+        assert!(is_valid_port(1));
+        assert!(is_valid_port(u16::MAX));
+        assert_eq!(normalize_status_port(0), DEFAULT_STATUS_PORT);
+    }
+
+    #[test]
+    fn telegram_timeouts_must_be_positive_toml_integers() {
+        assert!(!is_valid_telegram_timeout_secs(0));
+        assert!(is_valid_telegram_timeout_secs(1));
+        assert!(is_valid_telegram_timeout_secs(u64::from(u32::MAX)));
+        assert!(is_valid_telegram_timeout_secs(i64::MAX as u64));
+        assert!(!is_valid_telegram_timeout_secs(i64::MAX as u64 + 1));
     }
 
     #[test]

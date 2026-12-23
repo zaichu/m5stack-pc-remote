@@ -112,9 +112,8 @@ pub fn lock_battery(
 /// pollingスレッドで入るため共有する。leaf扱い(握ったまま送信系を呼ばない)。
 pub type SharedWakeWatch = Arc<Mutex<Option<Instant>>>;
 
-/// **ガードを呼び出した文の外へ持ち出さないこと。** `match *lock_wake_watch(..)` の
-/// 腕の中で取り直すと、`match` が終わるまでガードが解放されず自己デッドロックする
-/// (実機で再現済み、Issue #182)。呼び出し側は下の3つの公開関数を使う。
+/// `match *lock_wake_watch(..)` の腕の中で取り直すと、ガードが解放されず
+/// 自己デッドロックするため、待機の開始と判定はそれぞれ一度だけロックする。
 fn lock_wake_watch(
     wake_watch: &Mutex<Option<Instant>>,
 ) -> std::sync::MutexGuard<'_, Option<Instant>> {
@@ -123,15 +122,18 @@ fn lock_wake_watch(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// 起動指示後の待機の有無と開始時刻を読む。ガードはこの関数内で手放すため、
-/// 呼び出し側がガード保持中の再ロック(自己デッドロック)を起こせない。
-pub fn wake_watch_started(wake_watch: &SharedWakeWatch) -> Option<Instant> {
-    *lock_wake_watch(wake_watch)
-}
-
-/// 起動指示後の待機を終わらせる。ガードはこの関数内で手放す。
-pub fn clear_wake_watch(wake_watch: &SharedWakeWatch) {
-    *lock_wake_watch(wake_watch) = None;
+/// 期限判定と待機解除の間に再指示が入ると、新しい待機まで消してしまう。
+pub fn poll_wake_watch(
+    wake_watch: &SharedWakeWatch,
+    pc_online: bool,
+) -> Option<(wake_check::WakeNotice, u64)> {
+    let mut guard = lock_wake_watch(wake_watch);
+    let elapsed_secs = guard.as_ref()?.elapsed().as_secs();
+    let (next, notice) = wake_check::WakeWatch { waiting: true }.poll(pc_online, elapsed_secs);
+    if !next.waiting {
+        *guard = None;
+    }
+    notice.map(|notice| (notice, elapsed_secs))
 }
 
 /// 起動指示後の待機を開始・更新する。WOL送信に成功した呼び出し側だけが呼ぶ。

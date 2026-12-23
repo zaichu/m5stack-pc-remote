@@ -440,21 +440,7 @@ impl<'d> App<'d> {
     fn notify_pc_state(&mut self, now_online: bool, notifier: Option<&telegram::Notifier>) {
         // 単調時計の経過秒で判定する(NTPに依存しない)。成功時は所要時間付きで
         // 送り、安定通知側を既済に進める(10秒後の通知と二重にしない)。
-        // **ガードを `match *lock(..)` の対象に置いたまま取り直さない。**
-        // `match` が終わるまで解放されず自己デッドロックする(Issue #182)。
-        let started = telegram::wake_watch_started(&self.shared.wake_watch);
-        let wake_notice = match started {
-            None => None,
-            Some(started_at) => {
-                let elapsed_secs = started_at.elapsed().as_secs();
-                let (next, notice) =
-                    wake_check::WakeWatch { waiting: true }.poll(now_online, elapsed_secs);
-                if !next.waiting {
-                    telegram::clear_wake_watch(&self.shared.wake_watch);
-                }
-                notice.map(|notice| (notice, elapsed_secs))
-            }
-        };
+        let wake_notice = telegram::poll_wake_watch(&self.shared.wake_watch, now_online);
         let wake_succeeded = matches!(wake_notice, Some((wake_check::WakeNotice::Succeeded, _)));
         // 成功時は安定通知側を既済に進めたため、下の安定通知は回さない。
         // そうしないと10秒後に同じオンが「PCが起動しました。」として
@@ -506,10 +492,9 @@ impl<'d> App<'d> {
     }
 
     fn apply_brightness_change(&mut self, axp: &mut Axp<'_, '_>) {
-        // 明るさ設定の即時反映(Issue #167)。Telegramでの変更確定はpollingスレッドが
-        // NVSと共有メモリまで更新するため、I2Cを持つUIループが変化を見てDCDC3へ
-        // 適用する。変化時のみI2Cを触り、通常時はMutex取得1回だけで済ませる。
-        // 値はパーセントでありsecretではないためログへ出してよい。
+        if !self.backlight_on {
+            return;
+        }
         let now_brightness = self.shared.settings.brightness_percent();
         if now_brightness != self.applied_brightness {
             match board::apply_brightness(axp, now_brightness) {
@@ -550,8 +535,12 @@ impl<'d> App<'d> {
                 Err(e) => println!("sleep: backlight off failed: {e:?}"),
             },
             BacklightAction::Wake => {
-                match board::apply_brightness(axp, self.applied_brightness) {
+                let brightness = self.shared.settings.brightness_percent();
+                match board::apply_brightness(axp, brightness)
+                    .and_then(|()| board::set_backlight_on(axp, true))
+                {
                     Ok(()) => {
+                        self.applied_brightness = brightness;
                         self.backlight_on = true;
                         self.last_touch_activity_at = Instant::now();
                         println!("sleep: backlight on (touch)");
