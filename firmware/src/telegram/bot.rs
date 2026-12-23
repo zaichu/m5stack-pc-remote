@@ -20,6 +20,11 @@ use super::{
     lock_power, lock_state,
 };
 
+mod confirmation;
+mod ota;
+
+use self::confirmation::Confirmation;
+
 /// 確認待ちの操作。電源操作(REBOOT/SHUTDOWN)と設定変更(/set_*)とfirmware更新
 /// (/update)が、同じ「単回使用nonce付き確認」フローを共有する。同時に保留できるのは1件のみ。
 enum PendingKind {
@@ -49,7 +54,7 @@ enum Callback {
     /// `confirm:<target>:<nonce>` / `cancel:<target>:<nonce>`
     Decision {
         confirm: bool,
-        target: CallbackTarget,
+        target: ConfirmationTarget,
         nonce: String,
     },
     /// `setedit:<slug>`。設定値の入力を開始する。
@@ -87,13 +92,13 @@ impl Callback {
 
 /// callback_dataが指す確認の対象。値そのもの(新しいIP等)はcallback_dataに
 /// 入れない(Codexレビュー方針)。nonceだけで、実際の中身は`pending`側が持つ。
-enum CallbackTarget {
+enum ConfirmationTarget {
     Power(PowerAction),
     Config,
     FirmwareUpdate,
 }
 
-impl CallbackTarget {
+impl ConfirmationTarget {
     /// ボタンが指す対象と、実際に保留されている確認が一致するか。
     /// 一致しないボタン(古いメッセージ、別種類の保留との衝突)は無効として扱う。
     fn matches(&self, kind: &PendingKind) -> bool {
@@ -210,19 +215,11 @@ impl ConfigChange {
     }
 }
 
-/// 確認待ちは**同時に1件だけ**。操作ごとにスロットを分けると古い確認が生き続け、
-/// 「いつ押されるか分からないボタン」が増える。最後の1件だけを有効にする。
-struct Pending {
-    kind: PendingKind,
-    nonce: String,
-    expires_at: Instant,
-}
-
 pub struct Client {
     /// `getUpdates` の offset 進行。純粋ロジックは `telegram_cursor` 側にあり、
     /// hostテストで取りこぼしなしを固定する。
     cursor: UpdateCursor,
-    pending: Option<Pending>,
+    pending: Confirmation<PendingKind>,
     /// 設定変更ボタンを押した後、値の入力を待っている項目。
     pending_input: Option<PendingInput>,
     power_lock: PowerLock,
@@ -254,7 +251,7 @@ impl Client {
     ) -> Self {
         Self {
             cursor: UpdateCursor::new(),
-            pending: None,
+            pending: Confirmation::default(),
             pending_input: None,
             power_lock,
             operation_lock,
@@ -438,7 +435,7 @@ impl Client {
     fn set_operation_lock(&mut self, locked: bool) {
         self.operation_lock.set(locked);
         if locked {
-            self.pending = None;
+            self.pending.clear();
             self.pending_input = None;
         }
     }
@@ -484,12 +481,7 @@ impl Client {
     }
 
     fn request_confirmation(&mut self, chat_id: i64, action: PowerAction) {
-        let nonce = Self::generate_nonce();
-        self.pending = Some(Pending {
-            kind: PendingKind::Power(action),
-            nonce: nonce.clone(),
-            expires_at: Instant::now() + Duration::from_secs(self.config.telegram_confirm_ttl_secs),
-        });
+        let nonce = self.issue_confirmation(PendingKind::Power(action));
 
         let confirm_command = match action {
             PowerAction::Reboot => "/confirm_reboot",
@@ -519,14 +511,9 @@ impl Client {
         change: ConfigChange,
         current_value: String,
     ) {
-        let nonce = Self::generate_nonce();
         let label = change.label_ja();
         let new_value = change.display_value();
-        self.pending = Some(Pending {
-            kind: PendingKind::Config(change),
-            nonce: nonce.clone(),
-            expires_at: Instant::now() + Duration::from_secs(self.config.telegram_confirm_ttl_secs),
-        });
+        let nonce = self.issue_confirmation(PendingKind::Config(change));
 
         let text = format!(
             "{label}を変更しますか？\n現在: {current_value}\n変更後: {new_value}\n\
@@ -546,16 +533,22 @@ impl Client {
         );
     }
 
-    /// 確認nonceを検証し、結果に関わらず消費する(再利用させないため)。
-    /// 有効ならどの操作に対する確認だったかを返す。
-    fn consume_pending(&mut self, supplied: &str) -> Option<PendingKind> {
-        let pending = self.pending.take()?;
-        if !supplied.is_empty() && pending.nonce == supplied && Instant::now() < pending.expires_at
-        {
-            Some(pending.kind)
-        } else {
-            None
-        }
+    fn issue_confirmation(&mut self, kind: PendingKind) -> String {
+        let nonce = Self::generate_nonce();
+        self.pending.issue(
+            kind,
+            nonce.clone(),
+            Instant::now() + Duration::from_secs(self.config.telegram_confirm_ttl_secs),
+        );
+        nonce
+    }
+
+    fn consume_pending(
+        &mut self,
+        target: ConfirmationTarget,
+        supplied: &str,
+    ) -> Option<PendingKind> {
+        self.pending.consume(supplied, |kind| target.matches(kind))
     }
 
     fn run_power_action(&self, action: PowerAction) -> String {
@@ -601,10 +594,8 @@ impl Client {
     }
 
     fn handle_confirmation(&mut self, chat_id: i64, action: PowerAction, supplied: &str) {
-        let reply = match self.consume_pending(supplied) {
-            Some(PendingKind::Power(pending_action)) if pending_action == action => {
-                self.run_power_action(action)
-            }
+        let reply = match self.consume_pending(ConfirmationTarget::Power(action), supplied) {
+            Some(PendingKind::Power(_)) => self.run_power_action(action),
             _ => format!(
                 "有効なPCの{}確認がありません。期限切れ、使用済み、またはnonce不一致です。\nもう一度 /{} から実行してください。",
                 action.label_ja(),
@@ -616,216 +607,13 @@ impl Client {
 
     /// `/confirm_set <nonce>` の手入力フォールバック。ボタンが押せない場合に使う。
     fn handle_config_confirmation(&mut self, chat_id: i64, supplied: &str) {
-        let reply = match self.consume_pending(supplied) {
+        let reply = match self.consume_pending(ConfirmationTarget::Config, supplied) {
             Some(PendingKind::Config(change)) => self.apply_config_change(&change),
             _ => "有効な設定変更確認がありません。期限切れ、使用済み、または\
                   nonce不一致です。\nもう一度 /set_ip 等から実行してください。"
                 .to_string(),
         };
         self.api.send_message(chat_id, &reply);
-    }
-
-    /// `/update`: manifestを取得・検証し、現在の版と比較して確認を求める。
-    /// 同じ版なら確認ボタンもnonceも出さない。**無確認で更新はしない。**
-    fn handle_update_command(&mut self, chat_id: i64) {
-        let pc_ip_address = self.settings.pc_ip_address();
-        let manifest =
-            match crate::ota::fetch_verified_manifest(self.config.as_ref(), &pc_ip_address) {
-                Ok(manifest) => manifest,
-                Err(e) => {
-                    println!("ota: manifest fetch failed: {e}");
-                    self.api
-                        .send_message(chat_id, "更新情報の取得に失敗しました。");
-                    return;
-                }
-            };
-        let order = notify_stable::compare_versions(FIRMWARE_VERSION, &manifest.version);
-        let body =
-            notify_stable::ota_confirm_text(FIRMWARE_VERSION, &manifest.version, manifest.size);
-        if !order.shows_confirm_button() {
-            self.api.send_message(chat_id, &body);
-            return;
-        }
-        let nonce = Self::generate_nonce();
-        self.pending = Some(Pending {
-            kind: PendingKind::FirmwareUpdate {
-                version: manifest.version,
-            },
-            nonce: nonce.clone(),
-            expires_at: Instant::now() + Duration::from_secs(self.config.telegram_confirm_ttl_secs),
-        });
-
-        let text = format!("{body}\n手入力する場合: /confirm_update {nonce}");
-        let confirm_data = format!("confirm:update:{nonce}");
-        let cancel_data = format!("cancel:update:{nonce}");
-        self.api.send_message_with_confirm_buttons(
-            chat_id,
-            &text,
-            "更新",
-            &confirm_data,
-            &cancel_data,
-        );
-    }
-
-    /// `/confirm_update <nonce>` の手入力フォールバック。ボタンが押せない場合に使う。
-    fn handle_update_confirmation(&mut self, chat_id: i64, supplied: &str) {
-        let confirmed = self.consume_pending(supplied).and_then(|kind| match kind {
-            PendingKind::FirmwareUpdate { version } => Some(version),
-            _ => None,
-        });
-        let Some(confirmed_version) = confirmed else {
-            self.api.send_message(
-                chat_id,
-                "有効な更新確認がありません。期限切れ、使用済み、またはnonce不一致です。\
-                 \nもう一度 /update から実行してください。",
-            );
-            return;
-        };
-        self.execute_confirmed_ota_update(chat_id, &confirmed_version);
-    }
-
-    /// 確認時に合意した版と実行時のmanifestが食い違っていないか確認してから
-    /// OTAを実行する。ボタン経路と `/confirm_update` 手入力経路の共通 choke point。
-    ///
-    /// 確認から確定までの間にbridgeの配信物が差し替わると、正規に署名された
-    /// 別版でも署名検証は通る。合意した版と違う版を黙って適用しないため、
-    /// 実行直前に取得し直したmanifestの版の一致を要求する。一致したmanifestは
-    /// そのまま `execute_ota_update` へ渡して書き込みに使い、以降は再取得しない
-    /// (Issue #189: 再確認とダウンロード開始の間の差し替え窓を塞ぐ)。
-    /// 不一致・取得失敗のときは更新せず、`/update` のやり直しを求める
-    /// (確認は消費済みのため)。
-    fn execute_confirmed_ota_update(&self, chat_id: i64, confirmed_version: &str) {
-        let pc_ip_address = self.settings.pc_ip_address();
-        match crate::ota::fetch_verified_manifest(self.config.as_ref(), &pc_ip_address) {
-            Ok(manifest) if manifest.version == confirmed_version => {
-                self.execute_ota_update(chat_id, &manifest);
-            }
-            Ok(manifest) => {
-                println!(
-                    "ota: manifest version changed since confirm (confirmed={confirmed_version} now={})",
-                    manifest.version
-                );
-                self.api.send_message(
-                    chat_id,
-                    "更新情報が確認時から変わりました。更新は行いません。\
-                     \nもう一度 /update から実行してください。",
-                );
-            }
-            Err(e) => {
-                println!("ota: manifest re-fetch failed: {e}");
-                self.api.send_message(
-                    chat_id,
-                    "更新情報の取得に失敗しました。更新は行いません。\
-                     \nもう一度 /update から実行してください。",
-                );
-            }
-        }
-    }
-
-    /// 確認済みのfirmware更新を開始する。成功時はrebootして戻らない。
-    /// `manifest` は `execute_confirmed_ota_update` で版一致まで確認済みのもの。
-    ///
-    /// 呼び出し時点でlong pollingのHTTPS接続が閉じていること(ヒープ制約、`ota.rs` 冒頭)。
-    fn execute_ota_update(&self, chat_id: i64, manifest: &pc_remote_signing::OtaManifest) {
-        // 進捗表示用のメッセージを1つ立て、以降は editMessageText で書き換える。
-        // 新しいメッセージを毎回送るとチャットが進捗で埋まるため。
-        //
-        // message_id が取れなくても更新は続ける(進捗が出ないだけ)。
-        let progress_message_id = if chat_id != 0 {
-            self.api.send_message_returning_id(
-                chat_id,
-                "firmware更新を開始します。完了すると自動でM5Stackを再起動します。",
-            )
-        } else {
-            None
-        };
-
-        let result = self.run_ota_update(chat_id, progress_message_id, manifest);
-        if chat_id != 0 {
-            self.api.send_message(chat_id, &result);
-        }
-    }
-
-    /// 進捗メッセージを `editMessageText` で書き換える。進捗バーと適用通知の
-    /// 両方から使う共通 choke point (新しいメッセージは増やさない)。
-    fn edit_progress_message(
-        &self,
-        chat_id: i64,
-        message_id: i64,
-        last_text: &mut String,
-        text: String,
-    ) {
-        // Telegramは同一内容への editMessageText を400にするため、
-        // 変化したときだけ送る。
-        if text == *last_text {
-            return;
-        }
-        // 失敗しても握り潰す。進捗表示のためにOTAを止めない。
-        // `edit_message_text` の中でログは出る。
-        //
-        // 1回の通知にかかった時間を出す。通知の間はTLSハンドシェイクで
-        // ダウンロードが止まるため、刻みを細かくしてよいかの判断材料になる
-        // (`OTA_PROGRESS_STEP_PERCENT` を変えるときはこの値を見ること)。
-        let started = std::time::Instant::now();
-        self.api.edit_message_text(chat_id, message_id, &text);
-        println!(
-            "ota: progress notify took {}ms",
-            started.elapsed().as_millis()
-        );
-        *last_text = text;
-    }
-
-    /// 電源操作ロックを取り、検証済み `manifest` の版へOTAを実行する。
-    /// 成功時は `restart()` で戻らない。
-    fn run_ota_update(
-        &self,
-        chat_id: i64,
-        progress_message_id: Option<i64>,
-        manifest: &pc_remote_signing::OtaManifest,
-    ) -> String {
-        let _guard = lock_power(&self.power_lock);
-        let pc_ip_address = self.settings.pc_ip_address();
-
-        // 直前に送った本文。進捗バーと適用通知で別々に持つが、両者の文言自体を
-        // 変えてある (`notify_stable::ota_applying_text` 参照) ため、
-        // 段階が進んでも同一内容の400にならない。
-        let mut last_progress_text = String::new();
-        let mut last_applying_text = String::new();
-        let mut on_progress = |manifest: &pc_remote_signing::OtaManifest, received: u64| {
-            let Some(message_id) = progress_message_id else {
-                return;
-            };
-            let text = notify_stable::ota_progress_text(&manifest.version, received, manifest.size);
-            self.edit_progress_message(chat_id, message_id, &mut last_progress_text, text);
-        };
-        // 検証・書き込み完了の通知。同じメッセージを書き換える。
-        // `edit_message_text` は応答を待つ同期POSTのため、戻った時点で送信済みで
-        // あり、この後の `restart()` で欠けない。失敗してもM5Stackの再起動は止めない
-        // (コールバックは戻り値を持たない契約)。
-        let mut on_applying = |manifest: &pc_remote_signing::OtaManifest| {
-            let Some(message_id) = progress_message_id else {
-                return;
-            };
-            let text = notify_stable::ota_applying_text(&manifest.version);
-            self.edit_progress_message(chat_id, message_id, &mut last_applying_text, text);
-        };
-
-        match crate::ota::run_ota_update(
-            manifest,
-            self.config.as_ref(),
-            &pc_ip_address,
-            &mut on_progress,
-            &mut on_applying,
-        ) {
-            // 成功時は `restart()` で戻らないため、ここへは来ない。防御的に残す。
-            Ok(()) => "更新が完了しました。M5Stackを再起動します。".to_string(),
-            Err(e) => {
-                // 詳細(espのエラー文言を含む)はシリアルログにだけ残し、Telegramへは
-                // 接続先が混ざらない固定ラベルを返す。`user_message` のコメント参照。
-                println!("ota: update failed: {e}");
-                format!("firmware更新に失敗しました。\n{}", e.user_message())
-            }
-        }
     }
 
     fn dispatch_command(&mut self, chat_id: i64, command: &str, args: &str) {
@@ -877,11 +665,11 @@ impl Client {
     fn parse_callback_data(data: &str) -> Option<Callback> {
         fn decision(confirm: bool, target: &str, nonce: &str) -> Option<Callback> {
             let target = if target == "config" {
-                CallbackTarget::Config
+                ConfirmationTarget::Config
             } else if target == "update" {
-                CallbackTarget::FirmwareUpdate
+                ConfirmationTarget::FirmwareUpdate
             } else {
-                CallbackTarget::Power(PowerAction::from_slug(target)?)
+                ConfirmationTarget::Power(PowerAction::from_slug(target)?)
             };
             Some(Callback::Decision {
                 confirm,
@@ -1003,14 +791,9 @@ impl Client {
             }
         };
 
-        // nonceが一致しても、ボタンが指す対象(target)とpendingの中身が一致しない
-        // 限り有効扱いにしない(古いボタンや別種類の保留との取り違えを防ぐ)。
-        let valid = self
-            .consume_pending(&nonce)
-            .filter(|kind| target.matches(kind));
-        let is_confirm = confirm;
+        let valid = self.consume_pending(target, &nonce);
 
-        if !is_confirm {
+        if !confirm {
             let answer_text = if valid.is_some() {
                 "キャンセルしました"
             } else {
