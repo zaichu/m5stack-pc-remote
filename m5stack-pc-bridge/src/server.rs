@@ -9,7 +9,10 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    sync::{Mutex, OwnedMutexGuard},
+};
 
 use crate::{
     alert::AlertNotifier,
@@ -39,6 +42,7 @@ pub struct AppState {
     /// 電源実行の差し替え口。本番は `run_power_action`、結合テストは
     /// 記録だけのmockを渡す。テストが本物のexecutorに届かない根拠の1つ。
     power: PowerExecutor,
+    power_lock: Arc<Mutex<()>>,
     /// 認証失敗アラートの送信先。config未設定なら None(通知しないだけ)。
     alert: Option<Arc<AlertNotifier>>,
     /// テストで時刻を固定するためのクロック。
@@ -118,6 +122,7 @@ pub fn router_with_power(
         nonces: Arc::new(NonceStore::default()),
         dry_run: config.dry_run,
         power,
+        power_lock: Arc::default(),
         alert,
         clock: Arc::new(time::OffsetDateTime::now_utc),
         firmware,
@@ -334,13 +339,21 @@ async fn command(
         }
     };
 
-    // `SetSuspendState` はスリープからの復帰まで戻らないため、
-    // sleepだけは受理応答を先に返す(下の `sleep_accepted` 参照)。
+    let guard = if state.dry_run {
+        None
+    } else {
+        let Ok(guard) = Arc::clone(&state.power_lock).try_lock_owned() else {
+            return (StatusCode::CONFLICT, "power operation in progress").into_response();
+        };
+        Some(guard)
+    };
+
+    // sleepだけは受理応答を先に返すため、排他も実行スレッドに渡す。
     // reboot/shutdownは従来どおり実行完了後に200を返す。
     if action == PowerAction::Sleep {
-        return sleep_accepted(&state).await;
+        return sleep_accepted(&state, guard).await;
     }
-    execute_power_action(&state, action).await
+    execute_power_action(&state, action, guard).await
 }
 
 enum CommandBodyError {
@@ -358,13 +371,18 @@ fn parse_command_body(body: &Bytes) -> Result<CommandRequest, CommandBodyError> 
     Ok(request)
 }
 
-async fn execute_power_action(state: &AppState, action: PowerAction) -> Response {
+async fn execute_power_action(
+    state: &AppState,
+    action: PowerAction,
+    guard: Option<OwnedMutexGuard<()>>,
+) -> Response {
     // 監査ログも電源操作(shutdown.exeの起動)もblocking I/Oのため、
     // asyncワーカーを塞がないようblockingスレッドへ逃がす。fail-closed
     // (監査ログを残せないなら電源操作しない)の順序はこのクロージャ内で維持する。
     let dry_run = state.dry_run;
     let power = Arc::clone(&state.power);
     let outcome = tokio::task::spawn_blocking(move || -> Result<PowerResult, CommandFailure> {
+        let _guard = guard;
         audit_log::append(action.slug(), dry_run, "accepted").map_err(CommandFailure::Audit)?;
 
         let result = power(action, dry_run);
@@ -410,7 +428,7 @@ async fn execute_power_action(state: &AppState, action: PowerAction) -> Response
 /// `"accepted"` にする。実行の成否は応答に含められず、監査ログの追記と
 /// tracingにだけ残る。`dry_run` では実行スレッドを作らない。
 /// 監査ログを残せないときは実行せず500を返す(fail-closed、他actionと同様)。
-async fn sleep_accepted(state: &AppState) -> Response {
+async fn sleep_accepted(state: &AppState, guard: Option<OwnedMutexGuard<()>>) -> Response {
     let dry_run = state.dry_run;
     let power = Arc::clone(&state.power);
     let audit =
@@ -439,6 +457,7 @@ async fn sleep_accepted(state: &AppState) -> Response {
     if !dry_run {
         // tokioのblockingプールを復帰まで塞がないよう専用OSスレッドで実行する。
         std::thread::spawn(move || {
+            let _guard = guard;
             std::thread::sleep(SLEEP_RESPONSE_GRACE);
             match power(PowerAction::Sleep, false) {
                 Ok(_) => {

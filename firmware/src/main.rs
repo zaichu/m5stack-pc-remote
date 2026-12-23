@@ -157,7 +157,7 @@ impl<'d> App<'d> {
             shared: Shared {
                 config: app_config,
                 settings,
-                power_lock: Arc::new(Mutex::new(())),
+                power_lock: Arc::default(),
                 operation_lock: telegram::OperationLock::default(),
                 telegram_state: Arc::new(Mutex::new(telegram::State::Disabled)),
                 https_lock: Arc::new(Mutex::new(())),
@@ -215,31 +215,18 @@ impl<'d> App<'d> {
             self.sync_lock_indicator()?;
             self.apply_brightness_change(axp);
 
-            // タッチの立ち上がりだけを見ることで、1回のタップで1回だけ実行する。
-            let touch_point = match touch.get_touch_event() {
-                Ok(event) => event.p1.map(|p| (i32::from(p.x), i32::from(p.y))),
-                Err(_) => None,
-            };
-            let touch_down = touch_point.is_some();
-            let touch_rising_edge = touch_down && !touch_was_down;
-
-            if self.handle_backlight(touch_rising_edge, axp)? == LoopAction::Continue {
-                touch_was_down = touch_down;
-                std::thread::sleep(TOUCH_POLL_INTERVAL);
-                continue;
-            }
-
-            if self.handle_touch_action(
-                touch_point,
-                touch_was_down,
-                online_services.notifier.as_ref(),
-            )? == LoopAction::Continue
+            // 確認画面を開いた指が離れるまでは、同じ位置のOKを押せない。
+            let reading = touch
+                .get_touch_event()
+                .map(|event| event.p1.map(|p| (i32::from(p.x), i32::from(p.y))));
+            let press = backlight::new_press(&mut touch_was_down, reading);
+            if self.handle_backlight(press.is_some(), axp)? == LoopAction::Continue
+                || self.handle_touch_action(press, online_services.notifier.as_ref())?
+                    == LoopAction::Continue
             {
-                touch_was_down = touch_down;
                 std::thread::sleep(TOUCH_POLL_INTERVAL);
                 continue;
             }
-            touch_was_down = touch_down;
 
             self.expire_toast()?;
             self.update_clock_band()?;
@@ -564,15 +551,11 @@ impl<'d> App<'d> {
     fn handle_touch_action(
         &mut self,
         touch_point: Option<(i32, i32)>,
-        touch_was_down: bool,
         notifier: Option<&telegram::Notifier>,
     ) -> Result<LoopAction, Box<dyn Error>> {
         let Some((x, y)) = touch_point else {
             return Ok(LoopAction::Proceed);
         };
-        if touch_was_down {
-            return Ok(LoopAction::Proceed);
-        }
         // 判定対象は今表示している画面のボタンだけにする。全画面分を見ると
         // Main画面の空白(OK_BUTTONの領域)をタップしただけでトーストが出る。
         // CANCELは電源操作ではないため
@@ -585,10 +568,22 @@ impl<'d> App<'d> {
             }
             Screen::Confirm(_) => ui::OK_BUTTON.contains(x, y),
         };
-        if power_button_tapped && self.shared.operation_lock.is_locked() {
-            self.reject_locked()?;
-            return Ok(LoopAction::Continue);
-        }
+        let power_lock = Arc::clone(&self.shared.power_lock);
+        let _guard = if power_button_tapped {
+            if self.shared.operation_lock.is_locked() {
+                return self.reject_power(LOCKED_TOAST);
+            }
+            let Some(guard) = power_lock.lock_power() else {
+                return self.reject_power("OTA busy, retry later");
+            };
+            // 通常操作の順番待ちの間に /lock された場合も実行しない。
+            if self.shared.operation_lock.is_locked() {
+                return self.reject_power(LOCKED_TOAST);
+            }
+            Some(guard)
+        } else {
+            None
+        };
 
         match self.screen {
             // 電源ボタン行はMain/Calendarで共通のため、電源操作はまとめて
@@ -606,15 +601,6 @@ impl<'d> App<'d> {
     ) -> Result<LoopAction, Box<dyn Error>> {
         if ui::WAKE_BUTTON.contains(x, y) {
             println!("WAKE tapped at x={x} y={y}");
-            let power_lock = Arc::clone(&self.shared.power_lock);
-            let _guard = telegram::lock_power(&power_lock);
-            // status.lockedはループ先頭で読んだ値なので、判定から
-            // ここまでの間にTelegramの/lockが通っている可能性がある。
-            // 実行直前に共有状態を直接見る。
-            if self.shared.operation_lock.is_locked() {
-                self.reject_locked()?;
-                return Ok(LoopAction::Continue);
-            }
             self.show_toast(toast_expiry::SENDING_TEXT.to_string());
             self.refresh_current_screen()?;
             let (toast, report) = match net::send_wake_on_lan(
@@ -675,13 +661,6 @@ impl<'d> App<'d> {
             self.refresh_main()?;
         } else if ui::OK_BUTTON.contains(x, y) {
             println!("{} confirmed", action.slug());
-            let power_lock = Arc::clone(&self.shared.power_lock);
-            let _guard = telegram::lock_power(&power_lock);
-            // WAKEと同じ理由で、実行直前にロックを再確認する。
-            if self.shared.operation_lock.is_locked() {
-                self.reject_locked()?;
-                return Ok(LoopAction::Continue);
-            }
             let pc_ip_address = self.shared.settings.pc_ip_address();
             self.screen = Screen::Main;
             self.show_toast(toast_expiry::SENDING_TEXT.to_string());
@@ -760,12 +739,11 @@ impl<'d> App<'d> {
         self.toast_at = Instant::now();
     }
 
-    /// ロック中の操作を弾き、理由をトーストで表示してメイン画面へ戻す。
-    /// 呼び出し側はこの後ループを`continue`する。
-    fn reject_locked(&mut self) -> Result<(), Box<dyn Error>> {
-        self.show_toast(LOCKED_TOAST.to_string());
+    fn reject_power(&mut self, reason: &str) -> Result<LoopAction, Box<dyn Error>> {
+        self.show_toast(reason.to_string());
         self.screen = Screen::Main;
-        self.refresh_main()
+        self.refresh_main()?;
+        Ok(LoopAction::Continue)
     }
 
     /// 時計を含めてメイン画面全体を描き直す。

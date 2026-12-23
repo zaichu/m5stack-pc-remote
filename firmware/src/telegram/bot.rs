@@ -20,14 +20,15 @@ use crate::settings::RuntimeSettings;
 use super::{
     ALLOWED_WHILE_LOCKED, Api, BACKOFF_MAX, BACKOFF_MIN, FIRMWARE_VERSION, OperationLock,
     PowerLock, SharedBattery, SharedSleepWatch, SharedWakeWatch, State, allowed_chat_id,
-    begin_sleep_watch, ensure_root_ca, lock_battery, lock_https, lock_power, lock_state,
-    perform_wake,
+    begin_sleep_watch, ensure_root_ca, lock_battery, lock_https, lock_state, perform_wake,
 };
 
 mod confirmation;
 mod ota;
 
 use self::confirmation::Confirmation;
+
+const OTA_RETRY: &str = "更新中の電源操作は受け付けません。更新後にもう一度操作してください。";
 
 /// 確認待ちの操作。電源操作(REBOOT/SHUTDOWN)と設定変更(/set_*)とfirmware更新
 /// (/update)が、同じ「単回使用nonce付き確認」フローを共有する。同時に保留できるのは1件のみ。
@@ -435,10 +436,14 @@ impl Client {
 
     /// `/wake` と `/status` の起動ボタンの共通処理。
     fn do_wake(&mut self, chat_id: i64) {
+        let Some(guard) = self.lock_power() else {
+            self.api.send_message(chat_id, OTA_RETRY);
+            return;
+        };
         let wol_ok = perform_wake(
             &self.config.pc_mac_address,
             &self.settings,
-            lock_power(&self.power_lock),
+            guard,
             &self.wake_watch,
         );
         // 文言の正本は `wake_check::wake_request_text` /
@@ -452,6 +457,10 @@ impl Client {
     }
 
     fn request_confirmation(&mut self, chat_id: i64, action: PowerAction) {
+        if self.cursor.power_blocked() {
+            self.api.send_message(chat_id, OTA_RETRY);
+            return;
+        }
         let nonce = self.issue_confirmation(PendingKind::Power(action));
 
         let confirm_command = match action {
@@ -522,8 +531,17 @@ impl Client {
         self.pending.consume(supplied, |kind| target.matches(kind))
     }
 
+    fn lock_power(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        if self.cursor.power_blocked() {
+            return None;
+        }
+        self.power_lock.lock_power()
+    }
+
     fn run_power_action(&self, action: PowerAction) -> String {
-        let _guard = lock_power(&self.power_lock);
+        let Some(_guard) = self.lock_power() else {
+            return OTA_RETRY.to_string();
+        };
         let pc_ip_address = self.settings.pc_ip_address();
         match bridge_client::send_command(action, self.config.as_ref(), &pc_ip_address) {
             CommandOutcome::Accepted => {
@@ -684,6 +702,10 @@ impl Client {
                     self.api.edit_status(chat_id, message_id, &text, &rows);
                 }
                 self.api.answer_callback_query(id, "最新の状態にしました");
+            }
+            _ if self.cursor.power_blocked() => {
+                self.api
+                    .answer_callback_query_and_send(id, OTA_RETRY, chat_id, OTA_RETRY);
             }
             StatusAction::Wake => {
                 self.api.answer_callback_query(id, "PCの起動を指示します");
@@ -935,7 +957,11 @@ impl Client {
         // 誰かが別の値で呼んだ設定を引きずってcallback_queryが届かなくなり得るため、
         // 必要な種類を毎回明示する。値はJSON配列をpercent-encodeした固定文字列。
         const ALLOWED_UPDATES: &str = "%5B%22message%22%2C%22callback_query%22%5D";
-        let long_poll_timeout = self.config.telegram_long_poll_timeout_seconds;
+        let long_poll_timeout = if self.cursor.power_blocked() {
+            0
+        } else {
+            self.config.telegram_long_poll_timeout_seconds
+        };
         let url = format!(
             "{}?timeout={}&offset={}&limit={}&allowed_updates={ALLOWED_UPDATES}",
             self.api.api_url("getUpdates"),

@@ -558,6 +558,109 @@ async fn reboot_returns_500_when_power_execution_fails() {
 }
 
 #[tokio::test]
+async fn only_real_power_blocks_sleep_during_execution() {
+    let _audit_guard = AUDIT_PATH_LOCK.lock().await;
+    for dry_run in [true, false] {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = Arc::clone(&started);
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let power: PowerExecutor = Arc::new(move |action, dry| {
+            assert_eq!(action, PowerAction::Reboot);
+            assert_eq!(dry, dry_run);
+            signal.notify_one();
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(5))?;
+            anyhow::bail!("simulated reboot failure")
+        });
+        let paths = m5stack_pc_bridge::firmware::FirmwarePaths::from_exe_dir();
+        let app = router_with_power(
+            AgentConfig {
+                dry_run,
+                ..config()
+            },
+            paths,
+            power,
+        );
+        let body = r#"{"confirm":true}"#;
+        let reboot = tokio::spawn(app.clone().oneshot(signed_post("/reboot", "first", body)));
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let response = app
+            .oneshot(signed_post("/sleep", "second", body))
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(
+            reboot.await.unwrap().unwrap().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+        let expected = if dry_run {
+            StatusCode::OK
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(response.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn sleep_blocks_power_until_resume_or_failure() {
+    let _audit_guard = AUDIT_PATH_LOCK.lock().await;
+    for fail in [false, true] {
+        let (started, running) = std::sync::mpsc::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let power: PowerExecutor = Arc::new(move |action, dry_run| {
+            assert!(!dry_run);
+            if action == PowerAction::Sleep {
+                started.send(())?;
+                wait.lock().unwrap().recv_timeout(Duration::from_secs(5))?;
+                if fail {
+                    anyhow::bail!("simulated sleep failure");
+                }
+            }
+            Ok(accepted_sleep_result(false))
+        });
+        let paths = m5stack_pc_bridge::firmware::FirmwarePaths::from_exe_dir();
+        let app = router_with_power(config_nondry(), paths, power);
+        let post = |path: &str, nonce: &str| {
+            app.clone()
+                .oneshot(signed_post(path, nonce, r#"{"confirm":true}"#))
+        };
+        assert_eq!(
+            post("/sleep", "reserve").await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            post("/reboot", "reserved").await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        running.recv_timeout(Duration::from_secs(5)).unwrap();
+        for path in ["/shutdown", "/sleep", "/reboot"] {
+            assert_eq!(
+                post(path, path.trim_start_matches('/'))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+        resume.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for attempt in 0.. {
+            let response = post("/reboot", &format!("after-{attempt}")).await.unwrap();
+            if response.status() == StatusCode::OK {
+                break;
+            }
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn sleep_nondry_returns_accepted_without_blocking() {
     let _audit_guard = AUDIT_PATH_LOCK.lock().await;
     let audit_path = audit_log::path();

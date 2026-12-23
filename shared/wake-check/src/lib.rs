@@ -3,6 +3,8 @@
 //! テストする(`shared/*` 共通の方針)。時刻は扱わず単調時計の経過秒だけを受け取る
 //! (NTP未同期でも壊れない)。
 
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+
 /// 起動指示後にPCがオンになるのを待つ期限(秒)。
 /// Windows起動1〜2分 + STATUS安定判定20秒 + bridge起動のばらつきを見込んだ3分。
 /// **実機未測定。** ずれる場合はこの定数だけを変える(判定式は変えない)。
@@ -439,9 +441,63 @@ impl PowerAction {
     }
 }
 
+#[derive(Default)]
+pub struct PowerLock {
+    power: Mutex<()>,
+    ota: Mutex<()>,
+}
+
+impl PowerLock {
+    pub fn lock_power(&self) -> Option<MutexGuard<'_, ()>> {
+        let guard = self.power.lock().unwrap_or_else(PoisonError::into_inner);
+        if matches!(self.ota.try_lock(), Err(TryLockError::WouldBlock)) {
+            return None;
+        }
+        Some(guard)
+    }
+
+    pub fn lock_ota(&self) -> MutexGuard<'_, ()> {
+        // 通常操作の完了を待ってからOTAへ移り、転送中は通常操作の列を塞がない。
+        let _power = self.power.lock().unwrap_or_else(PoisonError::into_inner);
+        self.ota.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 #[cfg(test)]
 mod power_action_tests {
-    use super::PowerAction;
+    use super::{PowerAction, PowerLock};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn power_during_ota_is_rejected_and_can_be_retried_afterwards() {
+        let lock = PowerLock::default();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let ota = lock.lock_ota();
+            scope.spawn(|| tx.send(lock.lock_power().is_some()).unwrap());
+            let accepted = rx.recv_timeout(Duration::from_secs(2));
+            drop(ota);
+            assert_eq!(accepted, Ok(false));
+            assert!(lock.lock_power().is_some());
+        });
+    }
+
+    #[test]
+    fn ordinary_power_operations_wait_for_each_other() {
+        let lock = PowerLock::default();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let first = lock.lock_power().unwrap();
+            scope.spawn(|| tx.send(lock.lock_power().is_some()).unwrap());
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            drop(first);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(true));
+        });
+    }
 
     #[test]
     fn path_is_slug_prefixed_with_slash() {

@@ -18,9 +18,18 @@ pub const GET_UPDATES_MAX_BYTES: usize = 32 * 1024;
 pub struct UpdateCursor {
     next_offset: i64,
     synced: bool,
+    draining_after_ota: bool,
 }
 
 impl UpdateCursor {
+    pub fn after_ota(&mut self) {
+        self.draining_after_ota = true;
+    }
+
+    pub const fn power_blocked(&self) -> bool {
+        self.draining_after_ota
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -47,6 +56,7 @@ impl UpdateCursor {
         let dispatch = self.synced;
         if empty {
             self.synced = true;
+            self.draining_after_ota = false;
         }
         dispatch
     }
@@ -55,6 +65,21 @@ impl UpdateCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_ota_only_power_is_blocked_until_the_backlog_drains() {
+        let mut cursor = UpdateCursor::new();
+        cursor.advance([]);
+        cursor.after_ota();
+        for id in [10, 11] {
+            assert!(cursor.advance([id]));
+            assert!(cursor.power_blocked());
+            assert_eq!(cursor.offset(), id + 1);
+        }
+        cursor.advance([]);
+        assert!(cursor.advance([12]));
+        assert!(!cursor.power_blocked());
+    }
 
     #[test]
     fn limit_is_one() {

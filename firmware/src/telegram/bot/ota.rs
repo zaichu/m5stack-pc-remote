@@ -1,5 +1,5 @@
 use super::confirmation::matches_confirmed_version;
-use super::{Client, ConfirmationTarget, FIRMWARE_VERSION, PendingKind, lock_power};
+use super::{Client, ConfirmationTarget, FIRMWARE_VERSION, PendingKind};
 
 impl Client {
     /// `/update`: manifestを取得・検証し、現在の版と比較して確認を求める。
@@ -65,11 +65,13 @@ impl Client {
     /// (Issue #189: 再確認とダウンロード開始の間の差し替え窓を塞ぐ)。
     /// 不一致・取得失敗のときは更新せず、`/update` のやり直しを求める
     /// (確認は消費済みのため)。
-    pub(super) fn execute_confirmed_ota_update(&self, chat_id: i64, confirmed_version: &str) {
+    pub(super) fn execute_confirmed_ota_update(&mut self, chat_id: i64, confirmed_version: &str) {
         let pc_ip_address = self.settings.pc_ip_address();
         match crate::ota::fetch_verified_manifest(self.config.as_ref(), &pc_ip_address) {
             Ok(manifest) if matches_confirmed_version(confirmed_version, &manifest.version) => {
                 self.execute_ota_update(chat_id, &manifest);
+                // OTA中はこのスレッドで受信できないため、失敗後に滞留分を区別する。
+                self.cursor.after_ota();
             }
             Ok(manifest) => {
                 println!(
@@ -98,6 +100,7 @@ impl Client {
     ///
     /// 呼び出し時点でlong pollingのHTTPS接続が閉じていること(ヒープ制約、`ota.rs` 冒頭)。
     fn execute_ota_update(&self, chat_id: i64, manifest: &pc_remote_signing::OtaManifest) {
+        let guard = self.power_lock.lock_ota();
         // 進捗表示用のメッセージを1つ立て、以降は editMessageText で書き換える。
         // 新しいメッセージを毎回送るとチャットが進捗で埋まるため。
         //
@@ -112,6 +115,7 @@ impl Client {
         };
 
         let result = self.run_ota_update(chat_id, progress_message_id, manifest);
+        drop(guard);
         if chat_id != 0 {
             self.api.send_message(chat_id, &result);
         }
@@ -146,7 +150,7 @@ impl Client {
         *last_text = text;
     }
 
-    /// 電源操作ロックを取り、検証済み `manifest` の版へOTAを実行する。
+    /// 検証済み `manifest` の版へOTAを実行する。
     /// 成功時は `restart()` で戻らない。
     fn run_ota_update(
         &self,
@@ -154,7 +158,6 @@ impl Client {
         progress_message_id: Option<i64>,
         manifest: &pc_remote_signing::OtaManifest,
     ) -> String {
-        let _guard = lock_power(&self.power_lock);
         let pc_ip_address = self.settings.pc_ip_address();
 
         // 直前に送った本文。進捗バーと適用通知で別々に持つが、両者の文言自体を
