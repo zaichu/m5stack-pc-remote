@@ -27,13 +27,12 @@ impl Api {
     }
 
     pub(crate) fn http_client(&self) -> Result<HttpClient<EspHttpConnection>, Box<dyn Error>> {
-        self.http_client_with_timeout(Duration::from_secs(
+        Self::http_client_with_timeout(Duration::from_secs(
             u64::from(self.config.telegram_long_poll_timeout_seconds) + 10,
         ))
     }
 
     pub(crate) fn http_client_with_timeout(
-        &self,
         timeout: Duration,
     ) -> Result<HttpClient<EspHttpConnection>, Box<dyn Error>> {
         Ok(HttpClient::wrap(EspHttpConnection::new(
@@ -98,6 +97,8 @@ impl Api {
     pub(crate) fn send_message_returning_id(&self, chat_id: i64, text: &str) -> Option<i64> {
         use esp_idf_svc::io::Write;
 
+        const MAX_BYTES: usize = 2048;
+
         let _https_guard = lock_https(&self.https);
 
         let started = Instant::now();
@@ -125,7 +126,6 @@ impl Api {
             return None;
         }
 
-        const MAX_BYTES: usize = 2048;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 256];
         loop {
@@ -174,7 +174,7 @@ impl Api {
 
     /// Telegramの確認ボタンを1行で送る。callback_dataはTelegram上限内に収める。
     /// インラインキーボード付きで送る。`rows` は行の配列。
-    pub(crate) fn send_message_with_keyboard(&self, chat_id: i64, text: &str, rows: Value) {
+    pub(crate) fn send_message_with_keyboard(&self, chat_id: i64, text: &str, rows: &Value) {
         if let Err(e) = self.post_json(
             "sendMessage",
             &json!({
@@ -189,7 +189,7 @@ impl Api {
 
     /// `/status` 専用。`parse_mode=HTML` と操作ボタンを付けて送る。
     /// 既存の送信経路へは `parse_mode` を付けない(本文に `<` を含む通知が壊れるため)。
-    pub(crate) fn send_status(&self, chat_id: i64, text: &str, rows: Value) {
+    pub(crate) fn send_status(&self, chat_id: i64, text: &str, rows: &Value) {
         if let Err(e) = self.post_json(
             "sendMessage",
             &json!({
@@ -205,7 +205,7 @@ impl Api {
 
     /// 「更新」ボタンの書き換え。内容が同じとき Telegram は 400 を返すので、
     /// 失敗しても呼び出し側は続ける。
-    pub(crate) fn edit_status(&self, chat_id: i64, message_id: i64, text: &str, rows: Value) {
+    pub(crate) fn edit_status(&self, chat_id: i64, message_id: i64, text: &str, rows: &Value) {
         if let Err(e) = self.post_json(
             "editMessageText",
             &json!({
@@ -231,7 +231,7 @@ impl Api {
         self.send_message_with_keyboard(
             chat_id,
             text,
-            json!([[
+            &json!([[
                 { "text": confirm_label, "callback_data": confirm_data },
                 { "text": "キャンセル", "callback_data": cancel_data },
             ]]),

@@ -1,4 +1,5 @@
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -74,8 +75,8 @@ impl IntTy {
 }
 
 struct Key {
-    key: String,
-    /// 旧key。`key` が無ければこちらを見る。
+    name: String,
+    /// 旧key。`name` が無ければこちらを見る。
     alias: Option<String>,
     const_name: String,
     nvs_keys: Vec<String>,
@@ -128,9 +129,10 @@ fn parse_key(value: &toml::Value) -> Key {
                 .to_string()
         })
         .collect();
-    if nvs_keys.is_empty() {
-        panic!("config_keys.toml: `{key}` の nvs_keys は1つ以上指定してください");
-    }
+    assert!(
+        !nvs_keys.is_empty(),
+        "config_keys.toml: `{key}` の nvs_keys は1つ以上指定してください"
+    );
     let int_ty = table.get("int_ty").map(|value| {
         let name = value.as_str().unwrap_or_else(|| {
             panic!("config_keys.toml: `{key}` の int_ty は文字列で指定してください")
@@ -142,9 +144,10 @@ fn parse_key(value: &toml::Value) -> Key {
         let exprs = value.as_array().unwrap_or_else(|| {
             panic!("config_keys.toml: `{key}` の range は配列で指定してください")
         });
-        if exprs.len() != 2 {
-            panic!("config_keys.toml: `{key}` の range は2要素で指定してください");
-        }
+        assert!(
+            exprs.len() == 2,
+            "config_keys.toml: `{key}` の range は2要素で指定してください"
+        );
         let bound = |index: usize| {
             exprs[index].as_str().unwrap_or_else(|| {
                 panic!("config_keys.toml: `{key}` の range は文字列で指定してください")
@@ -155,9 +158,10 @@ fn parse_key(value: &toml::Value) -> Key {
     let default = table.get("default");
     let kind = match int_ty {
         None => {
-            if range.is_some() {
-                panic!("config_keys.toml: 文字列key `{key}` に range は指定できません");
-            }
+            assert!(
+                range.is_none(),
+                "config_keys.toml: 文字列key `{key}` に range は指定できません"
+            );
             let default = default.map(|value| {
                 value
                     .as_str()
@@ -178,7 +182,7 @@ fn parse_key(value: &toml::Value) -> Key {
         }
     };
     Key {
-        key,
+        name: key,
         alias,
         const_name,
         nvs_keys,
@@ -200,7 +204,7 @@ fn resolve_range_bound(expr: &str) -> i64 {
         return value;
     }
     match expr {
-        "u16::MAX as i64" => u16::MAX as i64,
+        "u16::MAX as i64" => i64::from(u16::MAX),
         "i64::MAX" => i64::MAX,
         "config_validation::DAILY_REPORT_DISABLED" => config_validation::DAILY_REPORT_DISABLED,
         "config_validation::DAILY_REPORT_HOUR_MAX" => config_validation::DAILY_REPORT_HOUR_MAX,
@@ -211,7 +215,7 @@ fn resolve_range_bound(expr: &str) -> i64 {
             config_validation::TIMEZONE_OFFSET_MAX_HOURS
         }
         "config_validation::BRIGHTNESS_MAX_PERCENT as i64" => {
-            config_validation::BRIGHTNESS_MAX_PERCENT as i64
+            i64::from(config_validation::BRIGHTNESS_MAX_PERCENT)
         }
         _ => panic!("config_keys.toml の range 引数を解釈できません: {expr}"),
     }
@@ -220,7 +224,7 @@ fn resolve_range_bound(expr: &str) -> i64 {
 /// Git管理外の `config.toml` を読み、`$OUT_DIR/generated_config.rs` を生成する。
 /// `src/main.rs` はこれを `build_config` moduleとして取り込む。secretを `src/` 配下の
 /// Rustソースに置かないことで、コンパイラ警告に実値が出る事故を避ける。
-/// 生成する定数には `#[allow(dead_code)]` を付け、未使用警告自体も出さない。
+/// 未使用の定数への警告は `build_config` module 側の `#[expect(dead_code)]` で受ける。
 fn generate_config() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR")
         .expect("Cargo always sets CARGO_MANIFEST_DIR for build scripts");
@@ -268,21 +272,17 @@ fn generate_config() -> Result<(), Box<dyn std::error::Error>> {
                 int_value(&table, spec, *ty, *default, *range).to_string(),
             ),
         };
-        out.push_str("#[allow(dead_code)]\n");
-        out.push_str(&format!(
-            "pub const {}: {ty} = {literal};\n\n",
-            spec.const_name
-        ));
-        out.push_str("#[allow(dead_code)]\n");
-        out.push_str(&format!(
-            "pub const NVS_KEY_{}: &str = {:?};\n",
+        writeln!(out, "pub const {}: {ty} = {literal};\n", spec.const_name)?;
+        writeln!(
+            out,
+            "pub const NVS_KEY_{}: &str = {:?};",
             spec.const_name, spec.nvs_keys[0]
-        ));
-        out.push_str("#[allow(dead_code)]\n");
-        out.push_str(&format!(
-            "pub const NVS_KEYS_{}: &[&str] = &{:?};\n\n",
+        )?;
+        writeln!(
+            out,
+            "pub const NVS_KEYS_{}: &[&str] = &{:?};\n",
             spec.const_name, spec.nvs_keys
-        ));
+        )?;
     }
 
     let out_dir = env::var("OUT_DIR").expect("Cargo always sets OUT_DIR for build scripts");
@@ -291,10 +291,10 @@ fn generate_config() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `key`、無ければ `alias` を引く。
+/// `name`、無ければ `alias` を引く。
 fn lookup<'a>(table: &'a toml::Table, spec: &Key) -> Option<&'a toml::Value> {
     table
-        .get(spec.key.as_str())
+        .get(spec.name.as_str())
         .or_else(|| spec.alias.as_deref().and_then(|alias| table.get(alias)))
 }
 
@@ -302,11 +302,11 @@ fn require<'a>(table: &'a toml::Table, spec: &Key) -> &'a toml::Value {
     lookup(table, spec).unwrap_or_else(|| match &spec.alias {
         Some(alias) => panic!(
             "config.toml に必須key `{}` がありません。旧key `{alias}` も未設定です。config.example.toml を確認してください",
-            spec.key
+            spec.name
         ),
         None => panic!(
             "config.toml に必須key `{}` がありません。config.example.toml を確認してください",
-            spec.key
+            spec.name
         ),
     })
 }
@@ -318,7 +318,7 @@ fn text_literal(table: &toml::Table, spec: &Key, default: Option<&str>) -> Strin
         (None, Some(default)) => default.to_string(),
         _ => require(table, spec)
             .as_str()
-            .unwrap_or_else(|| panic!("config.toml: `{}` は文字列で指定してください", spec.key))
+            .unwrap_or_else(|| panic!("config.toml: `{}` は文字列で指定してください", spec.name))
             .to_string(),
     };
     format!("{value:?}")
@@ -337,19 +337,18 @@ fn int_value(
         (None, Some(default)) => default,
         _ => require(table, spec)
             .as_integer()
-            .unwrap_or_else(|| panic!("config.toml: `{}` は整数で指定してください", spec.key)),
+            .unwrap_or_else(|| panic!("config.toml: `{}` は整数で指定してください", spec.name)),
     };
     // 範囲外をここで止めないと、生成された `pub const ...: u16 = 70000;` が
     // "literal out of range" として落ち、config.toml のどのkeyの値か分からなくなる。
-    if !(ty.min_value()..=ty.max_value()).contains(&value) {
-        panic!(
-            "config.toml: `{}` は {} の範囲({}〜{})で指定してください。指定値: {value}",
-            spec.key,
-            ty.rust_name(),
-            ty.min_value(),
-            ty.max_value()
-        );
-    }
+    assert!(
+        (ty.min_value()..=ty.max_value()).contains(&value),
+        "config.toml: `{}` は {} の範囲({}〜{})で指定してください。指定値: {value}",
+        spec.name,
+        ty.rust_name(),
+        ty.min_value(),
+        ty.max_value()
+    );
     // 型の範囲内でも意味上の有効範囲(正本はconfig-validation)の外は拒否する。
     // 書き込み側で止めないと、保存値が起動時のclampで別の値になる(Issue #228)。
     if let Some((min, max)) = range
@@ -357,7 +356,7 @@ fn int_value(
     {
         panic!(
             "config.toml: `{}` は{min}〜{max}で指定してください。指定値: {value}",
-            spec.key
+            spec.name
         );
     }
     value

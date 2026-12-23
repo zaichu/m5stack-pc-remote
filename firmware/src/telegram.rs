@@ -221,10 +221,9 @@ pub fn is_configured(config: &AppConfig) -> bool {
 /// HTTPSリクエスト前に1回だけ実行する。
 fn install_root_ca() -> Result<(), Box<dyn Error>> {
     let pem = TELEGRAM_ROOT_CA_PEM.as_bytes();
+    let pem_len = u32::try_from(pem.len())?;
     esp_idf_sys::esp!(unsafe { esp_idf_sys::esp_tls_init_global_ca_store() })?;
-    esp_idf_sys::esp!(unsafe {
-        esp_idf_sys::esp_tls_set_global_ca_store(pem.as_ptr(), pem.len() as u32)
-    })?;
+    esp_idf_sys::esp!(unsafe { esp_idf_sys::esp_tls_set_global_ca_store(pem.as_ptr(), pem_len) })?;
     Ok(())
 }
 
