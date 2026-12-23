@@ -135,7 +135,7 @@ fn execute_shutdown(args: &[&str]) -> anyhow::Result<()> {
         if !status.success() {
             anyhow::bail!("shutdown.exe exited with status {status}");
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(windows))]
     {

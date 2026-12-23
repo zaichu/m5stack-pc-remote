@@ -72,8 +72,7 @@ fn log_startup_error(err: &anyhow::Error) {
     {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_secs());
         let _ = writeln!(file, "[{now}] m5stack-pc-bridge service error: {err}");
     }
 }
@@ -94,7 +93,7 @@ fn run_service() -> anyhow::Result<()> {
 
     let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)?;
 
-    let result = run_and_report_status(&status_handle, stop_rx);
+    let result = run_and_report_status(status_handle, stop_rx);
 
     // 成功・失敗どちらでもSCMへ必ずStoppedを報告する。怠ると応答が途絶えて
     // 「応答なし」の分かりにくい汎用エラーになる。exit_codeは失敗時のみ非0とし、
@@ -104,12 +103,12 @@ fn run_service() -> anyhow::Result<()> {
     } else {
         ServiceExitCode::Win32(1)
     };
-    let _ = set_status(&status_handle, ServiceState::Stopped, false, exit_code);
+    let _ = set_status(status_handle, ServiceState::Stopped, false, exit_code);
     result
 }
 
 fn run_and_report_status(
-    status_handle: &service_control_handler::ServiceStatusHandle,
+    status_handle: service_control_handler::ServiceStatusHandle,
     stop_rx: mpsc::Receiver<()>,
 ) -> anyhow::Result<()> {
     set_status(
@@ -126,12 +125,11 @@ fn run_and_report_status(
     let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
 
     // mpsc(同期)側のSTOP通知をtokio側のgraceful shutdown signalへ橋渡しする。
-    let status_handle_for_stop = status_handle.clone();
     std::thread::spawn(move || {
         let _ = stop_rx.recv();
         // RunningのままだとSCMが「応答なし」と判断し得るため、停止処理に入ったことを即伝える。
         let _ = set_status(
-            &status_handle_for_stop,
+            status_handle,
             ServiceState::StopPending,
             false,
             ServiceExitCode::Win32(0),
@@ -152,7 +150,7 @@ fn run_and_report_status(
 }
 
 fn set_status(
-    status_handle: &service_control_handler::ServiceStatusHandle,
+    status_handle: service_control_handler::ServiceStatusHandle,
     state: ServiceState,
     accept_stop: bool,
     exit_code: ServiceExitCode,
