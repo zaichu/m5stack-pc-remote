@@ -442,12 +442,16 @@ const fn days_in_month(year: i64, month: u32) -> u32 {
 pub struct CalendarView {
     /// ヘッダータイトル。`YYYY-MM`、未同期時は`----/--`。
     pub title: String,
-    /// 同期済みかどうか。falseならグリッドは空で `NO CLOCK` を出す。
-    pub synced: bool,
+    /// 同期済みのときだけ当月グリッドと当日を持つ。
+    pub month: Option<SyncedMonth>,
+}
+
+/// 同期済み時の当月データ。
+pub struct SyncedMonth {
     /// 6行7列の日曜始まりグリッド。当月外はNone。
     pub weeks: [[Option<u32>; 7]; 6],
-    /// 今日の日付。未同期時はNone。
-    pub today: Option<u32>,
+    /// 今日の日付。
+    pub today: u32,
 }
 
 /// 当月の月間カレンダーを組み立てる。月初の曜日は当日の通日からの差分で求める
@@ -456,9 +460,7 @@ pub fn calendar_view(unix_secs: i64, tz_offset_hours: i64) -> CalendarView {
     let Some(today) = calendar_date(unix_secs, tz_offset_hours) else {
         return CalendarView {
             title: "----/--".to_string(),
-            synced: false,
-            weeks: [[None; 7]; 6],
-            today: None,
+            month: None,
         };
     };
     let local = unix_secs + tz_offset_hours * 3600;
@@ -474,9 +476,10 @@ pub fn calendar_view(unix_secs: i64, tz_offset_hours: i64) -> CalendarView {
     }
     CalendarView {
         title: format!("{:04}-{:02}", today.year, today.month),
-        synced: true,
-        weeks,
-        today: Some(today.day),
+        month: Some(SyncedMonth {
+            weeks,
+            today: today.day,
+        }),
     }
 }
 
@@ -516,17 +519,7 @@ pub fn draw_calendar(
     .draw(display)
     .map_err(draw_failed)?;
 
-    if !view.synced {
-        // 未同期時はグリッドを出さず、誤った1970年カレンダーを見せない。
-        Text::with_alignment(
-            "NO CLOCK",
-            Point::new(i32::from(DISPLAY_WIDTH) / 2, CAL_NO_CLOCK_BASELINE),
-            MonoTextStyle::new(&FONT_10X20, palette::TEXT),
-            Alignment::Center,
-        )
-        .draw(display)
-        .map_err(draw_failed)?;
-    } else {
+    if let Some(month) = &view.month {
         for (col, name) in CAL_WEEKDAY_NAMES.iter().enumerate() {
             Text::with_alignment(
                 name,
@@ -537,12 +530,12 @@ pub fn draw_calendar(
             .draw(display)
             .map_err(draw_failed)?;
         }
-        for (row, week) in view.weeks.iter().enumerate() {
+        for (row, week) in month.weeks.iter().enumerate() {
             for (col, cell) in week.iter().enumerate() {
                 if let Some(day) = cell {
                     let center_x = calendar_cell_center_x(col);
                     let row_top = CAL_GRID_TOP + row as i32 * CAL_ROW_H;
-                    let is_today = view.today == Some(*day);
+                    let is_today = month.today == *day;
                     if is_today {
                         // セル単位の矩形で塗るためフォントのベースライン位置に依存しない。
                         Rectangle::new(
@@ -564,6 +557,16 @@ pub fn draw_calendar(
                 }
             }
         }
+    } else {
+        // 未同期時はグリッドを出さず、誤った1970年カレンダーを見せない。
+        Text::with_alignment(
+            "NO CLOCK",
+            Point::new(i32::from(DISPLAY_WIDTH) / 2, CAL_NO_CLOCK_BASELINE),
+            MonoTextStyle::new(&FONT_10X20, palette::TEXT),
+            Alignment::Center,
+        )
+        .draw(display)
+        .map_err(draw_failed)?;
     }
 
     CALENDAR_BACK_BUTTON.draw(display, "BACK", palette::NEUTRAL, true)?;
