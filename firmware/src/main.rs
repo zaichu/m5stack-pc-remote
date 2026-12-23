@@ -31,7 +31,7 @@ use esp_idf_svc::nvs::EspDefaultNvsPartition;
 use app_config::AppConfig;
 use backlight::{Action as BacklightAction, SLEEP_TIMEOUT};
 use board::{DISPLAY_HEIGHT, DISPLAY_WIDTH, DisplayPins};
-use bridge_client::PowerAction;
+use bridge_client::{CommandOutcome, PowerAction};
 use online_services::OnlineServices;
 use settings::RuntimeSettings;
 use ui::{Status, TelegramState};
@@ -702,15 +702,15 @@ impl<'d> App<'d> {
                 self.shared.config.as_ref(),
                 &pc_ip_address,
             ) {
-                Ok(code) if bridge_client::is_accepted(code) => (
+                CommandOutcome::Accepted => (
                     "Command accepted".to_string(),
                     bridge_client::accepted_text(action),
                 ),
-                Ok(code) => (
+                CommandOutcome::Rejected(code) => (
                     format!("Command rejected ({code})"),
                     bridge_client::rejected_text(action, code),
                 ),
-                Err(e) => {
+                CommandOutcome::Failed(e) => {
                     println!("bridge command failed: {e}");
                     (
                         toast_expiry::send_failed_text(toast_expiry::is_bridge_unreachable(

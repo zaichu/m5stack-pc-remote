@@ -1,9 +1,9 @@
 use std::time::Duration;
 
+use crate::Shared;
 use crate::app_config::AppConfig;
-use crate::bridge_client;
-use crate::settings::RuntimeSettings;
-use crate::telegram::{OperationLock, PowerLock, SharedWakeWatch, begin_wake_watch, lock_power};
+use crate::bridge_client::{self, CommandOutcome, PowerAction};
+use crate::telegram::{lock_power, perform_wake};
 
 pub fn is_configured(config: &AppConfig) -> bool {
     !config.alexa_worker_url.trim().is_empty()
@@ -14,20 +14,14 @@ pub fn build_ws_url(base: &str, timestamp: i64, nonce: &str, signature: &str) ->
 }
 
 #[cfg(target_os = "espidf")]
-pub fn run(
-    config: &AppConfig,
-    settings: &RuntimeSettings,
-    power_lock: &PowerLock,
-    operation_lock: &OperationLock,
-    wake_watch: &SharedWakeWatch,
-) {
+pub fn run(shared: &Shared) {
     let mut delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
     loop {
-        if !is_configured(config) {
+        if !is_configured(&shared.config) {
             std::thread::sleep(Duration::from_secs(60));
             continue;
         }
-        match connect_and_serve(config, settings, power_lock, operation_lock, wake_watch) {
+        match connect_and_serve(shared) {
             Ok(()) => {
                 delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
                 std::thread::sleep(Duration::from_secs(delay_secs));
@@ -57,19 +51,13 @@ static WS_EVENT_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<WsEvent>>> =
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "espidf")]
-fn connect_and_serve(
-    config: &AppConfig,
-    settings: &RuntimeSettings,
-    power_lock: &PowerLock,
-    operation_lock: &OperationLock,
-    wake_watch: &SharedWakeWatch,
-) -> Result<(), Box<dyn std::error::Error>> {
+fn connect_and_serve(shared: &Shared) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::mpsc;
 
     let timestamp = bridge_client::unix_now()?;
     let nonce = bridge_client::nonce();
     let signature = bridge_client::request_signature(
-        config.bridge_shared_secret.as_bytes(),
+        shared.config.bridge_shared_secret.as_bytes(),
         alexa_command::WS_METHOD,
         alexa_command::WS_PATH,
         timestamp,
@@ -77,7 +65,7 @@ fn connect_and_serve(
         b"",
     )?;
     let url = build_ws_url(
-        &config.alexa_worker_url,
+        &shared.config.alexa_worker_url,
         timestamp.cast_signed(),
         &nonce,
         &signature,
@@ -95,15 +83,7 @@ fn connect_and_serve(
         Ok(WsEvent::Message(bytes)) => {
             connected = true;
             println!("alexa ws connected");
-            handle_message(
-                config,
-                settings,
-                power_lock,
-                operation_lock,
-                wake_watch,
-                &mut last,
-                &bytes,
-            );
+            handle_message(shared, &mut last, &bytes);
         }
         Ok(WsEvent::Disconnected) => {
             destroy_client(client);
@@ -121,15 +101,7 @@ fn connect_and_serve(
             }
             Ok(WsEvent::Message(bytes)) => {
                 connected = true;
-                handle_message(
-                    config,
-                    settings,
-                    power_lock,
-                    operation_lock,
-                    wake_watch,
-                    &mut last,
-                    &bytes,
-                );
+                handle_message(shared, &mut last, &bytes);
             }
             Ok(WsEvent::Disconnected) => {
                 if connected {
@@ -243,15 +215,7 @@ fn destroy_client(client: esp_idf_svc::ws::client::EspWebSocketClient<'static>) 
 }
 
 #[cfg(target_os = "espidf")]
-fn handle_message(
-    config: &AppConfig,
-    settings: &RuntimeSettings,
-    power_lock: &PowerLock,
-    operation_lock: &OperationLock,
-    wake_watch: &SharedWakeWatch,
-    last: &mut Option<alexa_command::PendingCommand>,
-    bytes: &[u8],
-) {
+fn handle_message(shared: &Shared, last: &mut Option<alexa_command::PendingCommand>, bytes: &[u8]) {
     if bytes == alexa_command::WS_PONG_TEXT.as_bytes() {
         return;
     }
@@ -262,83 +226,41 @@ fn handle_message(
         return;
     }
     *last = Some(pending);
-    execute(
-        config,
-        settings,
-        power_lock,
-        operation_lock,
-        wake_watch,
-        pending,
-    );
+    execute(shared, pending);
 }
 
 #[cfg(target_os = "espidf")]
-fn execute(
-    config: &AppConfig,
-    settings: &RuntimeSettings,
-    power_lock: &PowerLock,
-    operation_lock: &OperationLock,
-    wake_watch: &SharedWakeWatch,
-    pending: alexa_command::PendingCommand,
-) {
-    if operation_lock.is_locked() {
+fn execute(shared: &Shared, pending: alexa_command::PendingCommand) {
+    if shared.operation_lock.is_locked() {
         println!("alexa: locked, skipping");
         return;
     }
     match pending.command {
         alexa_command::AlexaCommand::Wake => {
-            let guard = lock_power(power_lock);
-            match crate::net::send_wake_on_lan(&config.pc_mac_address, settings.wol_port()) {
-                Ok(()) => {
-                    println!("WOL sent");
-                    drop(guard);
-                    let online_now = crate::net::check_pc_online(
-                        &settings.pc_status_addr(),
-                        crate::net::STATUS_PROBE_TIMEOUT,
-                    );
-                    begin_wake_watch(wake_watch, online_now);
-                }
-                Err(e) => {
-                    println!("WOL failed: {e}");
-                }
-            }
-        }
-        alexa_command::AlexaCommand::Shutdown => {
-            run_bridge(
-                power_lock,
-                config,
-                settings,
-                bridge_client::PowerAction::Shutdown,
+            perform_wake(
+                &shared.config.pc_mac_address,
+                &shared.settings,
+                &shared.power_lock,
+                &shared.wake_watch,
             );
         }
-        alexa_command::AlexaCommand::Reboot => {
-            run_bridge(
-                power_lock,
-                config,
-                settings,
-                bridge_client::PowerAction::Reboot,
-            );
-        }
+        alexa_command::AlexaCommand::Shutdown => run_bridge(shared, PowerAction::Shutdown),
+        alexa_command::AlexaCommand::Reboot => run_bridge(shared, PowerAction::Reboot),
     }
 }
 
 #[cfg(target_os = "espidf")]
-fn run_bridge(
-    power_lock: &PowerLock,
-    config: &AppConfig,
-    settings: &RuntimeSettings,
-    action: bridge_client::PowerAction,
-) {
-    let _guard = lock_power(power_lock);
-    let pc_ip_address = settings.pc_ip_address();
-    match bridge_client::send_command(action, config, &pc_ip_address) {
-        Ok(code) if bridge_client::is_accepted(code) => {
+fn run_bridge(shared: &Shared, action: PowerAction) {
+    let _guard = lock_power(&shared.power_lock);
+    let pc_ip_address = shared.settings.pc_ip_address();
+    match bridge_client::send_command(action, &shared.config, &pc_ip_address) {
+        CommandOutcome::Accepted => {
             println!("alexa bridge accepted: {}", action.slug());
         }
-        Ok(code) => {
+        CommandOutcome::Rejected(code) => {
             println!("alexa bridge rejected: {} ({code})", action.slug());
         }
-        Err(e) => {
+        CommandOutcome::Failed(e) => {
             println!("alexa bridge failed: {e}");
         }
     }
