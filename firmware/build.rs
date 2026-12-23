@@ -11,80 +11,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     generate_config()
 }
 
-/// config.tomlのkeyと、生成するRust定数の対応。新しい設定はここへ1行足す。
-/// 並びはそのまま生成順になる。
-const KEYS: &[Key] = &[
-    Key::text("wifi_ssid", "WIFI_SSID"),
-    Key::text("wifi_password", "WIFI_PASSWORD"),
-    Key::text("pc_mac_address", "PC_MAC_ADDRESS"),
-    // 整数keyの意味上の有効範囲は `.range()` が宣言の正本で、provisioning側は
-    // ここから導出して同じ検証をする(Issue #234)。portの0は無効。
-    Key::int("wol_port", "WOL_PORT", IntTy::U16).range(1, u16::MAX as i64),
-    // STATUS確認先のport。hostは持たず、`pc_ip_address` から読み出し時に導く
-    // (Issue #176)。既定は `config_validation::DEFAULT_STATUS_PORT` と同じ80。
-    // 0は「既定値を使う」の意味(`normalize_status_port`)なので範囲は絞らない。
-    Key::int("pc_status_port", "PC_STATUS_PORT", IntTy::U16).default(80),
-    Key::int("bridge_port", "BRIDGE_PORT", IntTy::U16)
-        .alias("agent_port")
-        .range(1, u16::MAX as i64),
-    Key::text("bridge_shared_secret", "BRIDGE_SHARED_SECRET").alias("agent_shared_secret"),
-    Key::text("pc_ip_address", "PC_IP_ADDRESS"),
-    Key::text("telegram_bot_token", "TELEGRAM_BOT_TOKEN"),
-    Key::text("telegram_allowed_user_id", "TELEGRAM_ALLOWED_USER_ID"),
-    // 0はpollのbusy-loop・確認の即時失効を意味するため1以上。
-    Key::int(
-        "telegram_long_poll_timeout_seconds",
-        "TELEGRAM_LONG_POLL_TIMEOUT_SECONDS",
-        IntTy::U32,
-    )
-    .range(1, i64::MAX),
-    Key::int(
-        "telegram_confirm_ttl_secs",
-        "TELEGRAM_CONFIRM_TTL_SECS",
-        IntTy::U64,
-    )
-    .range(1, i64::MAX),
-    // 定期レポート関連は後から追加した任意keyなので、既存のconfig.tomlでも
-    // ビルドが通るよう既定値を持たせる(必須にするとkey追加まで壊れる)。
-    // 有効範囲の正本は config-validation crate(Issue #228)。
-    Key::int("daily_report_hour", "DAILY_REPORT_HOUR", IntTy::I64)
-        .default(config_validation::DAILY_REPORT_DISABLED)
-        .range(
-            config_validation::DAILY_REPORT_DISABLED,
-            config_validation::DAILY_REPORT_HOUR_MAX,
-        ),
-    Key::int("timezone_offset_hours", "TIMEZONE_OFFSET_HOURS", IntTy::I64)
-        .default(0)
-        .range(
-            config_validation::TIMEZONE_OFFSET_MIN_HOURS,
-            config_validation::TIMEZONE_OFFSET_MAX_HOURS,
-        ),
-    // 画面の明るさ(Issue #167)。後から追加した任意keyなので既定値100
-    // (現状の2800mVと同じ明るさ)を持たせ、既存のconfig.tomlでもビルドが通る。
-    Key::int("brightness", "BRIGHTNESS", IntTy::U8)
-        .default(config_validation::BRIGHTNESS_MAX_PERCENT as i64)
-        .range(0, config_validation::BRIGHTNESS_MAX_PERCENT as i64),
-    Key::text("alexa_worker_url", "ALEXA_WORKER_URL").default_text(""),
-];
-
 enum Kind {
     Text {
-        default: Option<&'static str>,
+        default: Option<String>,
     },
     Int {
         ty: IntTy,
-        /// `Some` なら任意key。key が無いときはこの値を使う。
-        /// default は整数keyだけの意味なので、Int の内側に持たせる。
         default: Option<i64>,
-        /// 型の範囲より狭い意味上の有効範囲(両端含む)。正本はconfig-validation。
         range: Option<(i64, i64)>,
     },
 }
 
-/// 生成する定数のRust型。文字列の型名だと範囲チェックができず、
-/// `wol_port = 70000` のような値が生成側の "literal out of range" コンパイルエラーに
-/// 化けて config.toml のどのkeyが悪いか分からなくなる。ビルド時に型名と範囲の
-/// 両方で検証し、キー名入りのエラーにするため enum で持つ。
 #[derive(Clone, Copy)]
 enum IntTy {
     U8,
@@ -95,6 +32,17 @@ enum IntTy {
 }
 
 impl IntTy {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "U8" => Some(Self::U8),
+            "U16" => Some(Self::U16),
+            "U32" => Some(Self::U32),
+            "U64" => Some(Self::U64),
+            "I64" => Some(Self::I64),
+            _ => None,
+        }
+    }
+
     const fn rust_name(self) -> &'static str {
         match self {
             Self::U8 => "u8",
@@ -126,110 +74,146 @@ impl IntTy {
 }
 
 struct Key {
-    key: &'static str,
+    key: String,
     /// 旧key。`key` が無ければこちらを見る。
-    alias: Option<&'static str>,
-    const_name: &'static str,
+    alias: Option<String>,
+    const_name: String,
+    nvs_keys: Vec<String>,
     kind: Kind,
 }
 
-impl Key {
-    const fn text(key: &'static str, const_name: &'static str) -> Self {
-        Self {
-            key,
-            alias: None,
-            const_name,
-            kind: Kind::Text { default: None },
+fn load_keys(manifest_dir: &Path) -> Vec<Key> {
+    let path = manifest_dir.join("config_keys.toml");
+    println!("cargo:rerun-if-changed={}", path.display());
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{} を読めません: {e}", path.display()));
+    let table: toml::Table = raw
+        .parse()
+        .unwrap_or_else(|e| panic!("{} をTOMLとして解析できません: {e}", path.display()));
+    let entries = table
+        .get("keys")
+        .and_then(toml::Value::as_array)
+        .unwrap_or_else(|| panic!("{} に `keys` 配列がありません", path.display()));
+    entries.iter().map(parse_key).collect()
+}
+
+fn parse_key(value: &toml::Value) -> Key {
+    let table = value
+        .as_table()
+        .unwrap_or_else(|| panic!("config_keys.toml: `keys` の要素はテーブルで指定してください"));
+    let key = required_string(table, "toml_key");
+    let const_name = required_string(table, "const_name");
+    let alias = table.get("alias").map(|value| {
+        value
+            .as_str()
+            .unwrap_or_else(|| {
+                panic!("config_keys.toml: `{key}` の alias は文字列で指定してください")
+            })
+            .to_string()
+    });
+    let nvs_values = table
+        .get("nvs_keys")
+        .and_then(toml::Value::as_array)
+        .unwrap_or_else(|| {
+            panic!("config_keys.toml: `{key}` の nvs_keys は配列で指定してください")
+        });
+    let nvs_keys: Vec<String> = nvs_values
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .unwrap_or_else(|| {
+                    panic!("config_keys.toml: `{key}` の nvs_keys は文字列で指定してください")
+                })
+                .to_string()
+        })
+        .collect();
+    if nvs_keys.is_empty() {
+        panic!("config_keys.toml: `{key}` の nvs_keys は1つ以上指定してください");
+    }
+    let int_ty = table.get("int_ty").map(|value| {
+        let name = value.as_str().unwrap_or_else(|| {
+            panic!("config_keys.toml: `{key}` の int_ty は文字列で指定してください")
+        });
+        IntTy::from_name(name)
+            .unwrap_or_else(|| panic!("config_keys.toml: `{key}` の int_ty `{name}` は未対応です"))
+    });
+    let range = table.get("range").map(|value| {
+        let exprs = value.as_array().unwrap_or_else(|| {
+            panic!("config_keys.toml: `{key}` の range は配列で指定してください")
+        });
+        if exprs.len() != 2 {
+            panic!("config_keys.toml: `{key}` の range は2要素で指定してください");
         }
-    }
-
-    const fn int(key: &'static str, const_name: &'static str, ty: IntTy) -> Self {
-        Self {
-            key,
-            alias: None,
-            const_name,
-            kind: Kind::Int {
-                ty,
-                default: None,
-                range: None,
-            },
-        }
-    }
-
-    const fn alias(mut self, alias: &'static str) -> Self {
-        self.alias = Some(alias);
-        self
-    }
-
-    /// 任意keyの既定値。整数key専用。Text key に付けると const 評価時の
-    /// panic(= build.rs のコンパイルエラー)になり、黙って無視されない。
-    const fn default(self, default: i64) -> Self {
-        let Self {
-            key,
-            alias,
-            const_name,
-            kind,
-        } = self;
-        let kind = match kind {
-            Kind::Int { ty, range, .. } => Kind::Int {
-                ty,
-                default: Some(default),
-                range,
-            },
-            Kind::Text { .. } => panic!("Key::default() は整数keyにのみ使えます"),
+        let bound = |index: usize| {
+            exprs[index].as_str().unwrap_or_else(|| {
+                panic!("config_keys.toml: `{key}` の range は文字列で指定してください")
+            })
         };
-        Self {
-            key,
-            alias,
-            const_name,
-            kind,
+        (resolve_range_bound(bound(0)), resolve_range_bound(bound(1)))
+    });
+    let default = table.get("default");
+    let kind = match int_ty {
+        None => {
+            if range.is_some() {
+                panic!("config_keys.toml: 文字列key `{key}` に range は指定できません");
+            }
+            let default = default.map(|value| {
+                value
+                    .as_str()
+                    .unwrap_or_else(|| {
+                        panic!("config_keys.toml: `{key}` の default は文字列で指定してください")
+                    })
+                    .to_string()
+            });
+            Kind::Text { default }
         }
+        Some(ty) => {
+            let default = default.map(|value| {
+                value.as_integer().unwrap_or_else(|| {
+                    panic!("config_keys.toml: `{key}` の default は整数で指定してください")
+                })
+            });
+            Kind::Int { ty, default, range }
+        }
+    };
+    Key {
+        key,
+        alias,
+        const_name,
+        nvs_keys,
+        kind,
     }
+}
 
-    const fn default_text(self, default: &'static str) -> Self {
-        let Self {
-            key,
-            alias,
-            const_name,
-            kind,
-        } = self;
-        let kind = match kind {
-            Kind::Text { .. } => Kind::Text {
-                default: Some(default),
-            },
-            Kind::Int { .. } => panic!("Key::default_text() は文字列keyにのみ使えます"),
-        };
-        Self {
-            key,
-            alias,
-            const_name,
-            kind,
-        }
+fn required_string(table: &toml::Table, name: &str) -> String {
+    table
+        .get(name)
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| panic!("config_keys.toml: `{name}` は必須の文字列です"))
+        .to_string()
+}
+
+fn resolve_range_bound(expr: &str) -> i64 {
+    let expr = expr.trim();
+    if let Ok(value) = expr.parse::<i64>() {
+        return value;
     }
-
-    /// 意味上の有効範囲(両端含む)。整数key専用。範囲外はconfig.tomlエラーにする。
-    /// Text key に付けると const 評価時の panic(= build.rs のコンパイルエラー)になる。
-    const fn range(self, min: i64, max: i64) -> Self {
-        let Self {
-            key,
-            alias,
-            const_name,
-            kind,
-        } = self;
-        let kind = match kind {
-            Kind::Int { ty, default, .. } => Kind::Int {
-                ty,
-                default,
-                range: Some((min, max)),
-            },
-            Kind::Text { .. } => panic!("Key::range() は整数keyにのみ使えます"),
-        };
-        Self {
-            key,
-            alias,
-            const_name,
-            kind,
+    match expr {
+        "u16::MAX as i64" => u16::MAX as i64,
+        "i64::MAX" => i64::MAX,
+        "config_validation::DAILY_REPORT_DISABLED" => config_validation::DAILY_REPORT_DISABLED,
+        "config_validation::DAILY_REPORT_HOUR_MAX" => config_validation::DAILY_REPORT_HOUR_MAX,
+        "config_validation::TIMEZONE_OFFSET_MIN_HOURS" => {
+            config_validation::TIMEZONE_OFFSET_MIN_HOURS
         }
+        "config_validation::TIMEZONE_OFFSET_MAX_HOURS" => {
+            config_validation::TIMEZONE_OFFSET_MAX_HOURS
+        }
+        "config_validation::BRIGHTNESS_MAX_PERCENT as i64" => {
+            config_validation::BRIGHTNESS_MAX_PERCENT as i64
+        }
+        _ => panic!("config_keys.toml の range 引数を解釈できません: {expr}"),
     }
 }
 
@@ -262,6 +246,8 @@ fn generate_config() -> Result<(), Box<dyn std::error::Error>> {
         );
     };
 
+    let keys = load_keys(Path::new(&manifest_dir));
+
     // 旧key `pc_status_addr` が残っていてもビルドは通す(未知のkeyは読まない)。
     // ただし黙って無視すると「効いている」と誤解するため、存在だけを知らせる。
     // 値はネットワーク情報のため、警告にも値自体は絶対に出力しない。
@@ -274,18 +260,28 @@ fn generate_config() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut out = String::new();
-    for spec in KEYS {
-        let (ty, literal) = match spec.kind {
-            Kind::Text { default } => ("&str", text_literal(&table, spec, default)),
+    for spec in &keys {
+        let (ty, literal) = match &spec.kind {
+            Kind::Text { default } => ("&str", text_literal(&table, spec, default.as_deref())),
             Kind::Int { ty, default, range } => (
                 ty.rust_name(),
-                int_value(&table, spec, ty, default, range).to_string(),
+                int_value(&table, spec, *ty, *default, *range).to_string(),
             ),
         };
         out.push_str("#[allow(dead_code)]\n");
         out.push_str(&format!(
             "pub const {}: {ty} = {literal};\n\n",
             spec.const_name
+        ));
+        out.push_str("#[allow(dead_code)]\n");
+        out.push_str(&format!(
+            "pub const NVS_KEY_{}: &str = {:?};\n",
+            spec.const_name, spec.nvs_keys[0]
+        ));
+        out.push_str("#[allow(dead_code)]\n");
+        out.push_str(&format!(
+            "pub const NVS_KEYS_{}: &[&str] = &{:?};\n\n",
+            spec.const_name, spec.nvs_keys
         ));
     }
 
@@ -298,12 +294,12 @@ fn generate_config() -> Result<(), Box<dyn std::error::Error>> {
 /// `key`、無ければ `alias` を引く。
 fn lookup<'a>(table: &'a toml::Table, spec: &Key) -> Option<&'a toml::Value> {
     table
-        .get(spec.key)
-        .or_else(|| spec.alias.and_then(|alias| table.get(alias)))
+        .get(spec.key.as_str())
+        .or_else(|| spec.alias.as_deref().and_then(|alias| table.get(alias)))
 }
 
 fn require<'a>(table: &'a toml::Table, spec: &Key) -> &'a toml::Value {
-    lookup(table, spec).unwrap_or_else(|| match spec.alias {
+    lookup(table, spec).unwrap_or_else(|| match &spec.alias {
         Some(alias) => panic!(
             "config.toml に必須key `{}` がありません。旧key `{alias}` も未設定です。config.example.toml を確認してください",
             spec.key

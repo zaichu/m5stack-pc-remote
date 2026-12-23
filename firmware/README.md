@@ -157,8 +157,8 @@ M5Stackの起動時はESP-IDF NVSの `m5remote` namespaceを先に読み、存�
 | `brightness` | `brightness` | 任意（既定 100） | 画面の明るさ(0〜100のパーセント) |
 | `alexa_url` | `alexa_worker_url` | 任意（既定 空、無効） | Alexa WorkerのWebSocket接続先URL |
 
-この表は `scripts/config_keys.py` が `firmware/build.rs` と `src/app_config.rs` から
-導出する対応と機械的に突合される(`make config-key-check`、`make check`に含まれる)。
+この表は `scripts/config_keys.py` が `firmware/config_keys.toml` の設定キー定義と突合する
+(`make config-key-check`、`make check`に含まれる)。
 源码と表のどちらか片方にkeyを足しただけではCIが通らない。
 
 NVS上では全keyを文字列として保存する。`wol_port`、`status_port`、`bridge_port`、

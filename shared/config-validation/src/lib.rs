@@ -51,8 +51,8 @@ pub fn resolve_status_addr_with(
     resolve_hostname(trimmed)
 }
 
-/// STATUS確認先portの既定値。`firmware/build.rs` の
-/// `Key::int("pc_status_port", ...).default(80)` と同じ値にすること。
+/// STATUS確認先portの既定値。`firmware/config_keys.toml` の
+/// `pc_status_port` の default(80)と同じ値にすること。
 pub const DEFAULT_STATUS_PORT: u16 = 80;
 
 pub const fn normalize_status_port(port: u16) -> u16 {

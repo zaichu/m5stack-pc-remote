@@ -2,8 +2,8 @@
 """Rust firmware用のNVS設定イメージを生成し、必要なら実機へ書き込む。
 
 config.toml keyとNVS keyの対応はここで持たず、`config_keys.py` が
-`firmware/build.rs` と `firmware/src/app_config.rs` から導出したものを正本にする(#76)。
-新しい設定キーは源码側(build.rs / app_config.rs)に追加するだけで、このスクリプトの
+`firmware/config_keys.toml` から導出したものを正本にする(#76)。
+新しい設定キーは `firmware/config_keys.toml` に追加するだけで、このスクリプトの
 編集は不要になる。
 
 secret値は表示しない。生成物はsecretを含むためGit管理外に置く。
@@ -79,7 +79,7 @@ def load_config(path: Path, keys: tuple[ConfigKey, ...]) -> dict[str, object]:
 
 
 def apply_toml_aliases(data: dict[str, object], keys: tuple[ConfigKey, ...]) -> None:
-    """build.rsのKEYSが持つ旧TOML key(agent_port等)を新keyへ引き継ぐ。"""
+    """config_keys.tomlが持つ旧TOML key(agent_port等)を新keyへ引き継ぐ。"""
     for key in keys:
         if key.toml_alias and key.toml_key not in data and key.toml_alias in data:
             data[key.toml_key] = data[key.toml_alias]
@@ -89,7 +89,7 @@ def validate_config(
     data: dict[str, object], keys: tuple[ConfigKey, ...] | None = None
 ) -> None:
     # derive_mappings() から required なキーを導出する。新キーを追加しても
-    # firmware/build.rs の KEYS へ追加するだけで検証対象に含まれる。
+    # firmware/config_keys.toml へ追加するだけで検証対象に含まれる。
     # telegram_* は placeholder 値で無効化できる運用のため空チェックの対象から外す。
     if keys is None:
         keys = derive_mappings()
@@ -102,8 +102,8 @@ def validate_config(
     if empty:
         raise ValueError("空にできないconfigがあります: " + ", ".join(empty))
 
-    # 整数keyの型・範囲検証。個別のkey名をここへ書かず、build.rs の IntTy と
-    # `.range()` 宣言を config_keys.py 経由で共有する(Issue #234)。ここで
+    # 整数keyの型・範囲検証。個別のkey名をここへ書かず、config_keys.toml の int_ty と
+    # range 宣言を config_keys.py 経由で共有する(Issue #234)。ここで
     # 拒否しないと、保存した値が起動時のparse失敗・clampで別の値になる。
     for key in keys:
         if key.int_ty is None or key.toml_key not in data:
