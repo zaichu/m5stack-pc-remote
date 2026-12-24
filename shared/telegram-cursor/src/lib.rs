@@ -25,11 +25,14 @@ pub struct UpdateCursor {
     last_update_at: Option<Instant>,
     synced: bool,
     draining_after_ota: bool,
+    ttl_secs: u64,
+    failed_since: Option<Instant>,
+    draining_after_gap: bool,
 }
 
 impl UpdateCursor {
     pub const fn poll_timeout(&self, configured: u32) -> u32 {
-        if self.synced && !self.draining_after_ota {
+        if self.synced && self.failed_since.is_none() && !self.stale_callbacks() {
             configured
         } else {
             0
@@ -44,8 +47,28 @@ impl UpdateCursor {
         self.draining_after_ota
     }
 
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(ttl_secs: u64) -> Self {
+        Self {
+            ttl_secs,
+            ..Self::default()
+        }
+    }
+
+    pub fn poll_failed(&mut self, started: Instant) {
+        self.failed_since.get_or_insert(started);
+    }
+
+    // callbackのmessage.dateはボタンを押した時刻ではなく、元の投稿の時刻。
+    pub const fn stale_callbacks(&self) -> bool {
+        self.draining_after_gap || self.draining_after_ota
+    }
+
+    pub fn command_expired(&self, command: &str, sent: Option<u64>, now: Option<u64>) -> bool {
+        matches!(command, "/wake" | "/unlock")
+            && match now {
+                Some(now) => sent.is_none_or(|date| now.saturating_sub(date) >= self.ttl_secs),
+                None => self.stale_callbacks(),
+            }
     }
 
     /// 次回 `getUpdates` へ渡す `offset`。
@@ -77,9 +100,13 @@ impl UpdateCursor {
             }
         }
         let dispatch = self.synced;
+        if let Some(started) = self.failed_since.take() {
+            self.draining_after_gap |= now.duration_since(started).as_secs() >= self.ttl_secs;
+        }
         if empty {
             self.synced = true;
             self.draining_after_ota = false;
+            self.draining_after_gap = false;
         }
         dispatch
     }
@@ -90,8 +117,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_immediate_commands_expire_with_the_confirmation_ttl() {
+        let cursor = UpdateCursor::new(45);
+        for command in ["/wake", "/unlock"] {
+            assert!(!cursor.command_expired(command, Some(956), Some(1000)));
+            assert!(cursor.command_expired(command, Some(955), Some(1000)));
+            assert!(cursor.command_expired(command, None, Some(1000)));
+            assert!(!cursor.command_expired(command, Some(1), None));
+        }
+        for command in ["/status", "/lock", "/settings"] {
+            assert!(!cursor.command_expired(command, Some(1), Some(1000)));
+        }
+    }
+
+    #[test]
+    fn long_poll_failure_blocks_undated_operations_until_an_empty_batch() {
+        let mut cursor = UpdateCursor::new(60);
+        let start = Instant::now();
+        cursor.advance_at([], start);
+        cursor.poll_failed(start);
+        cursor.poll_failed(start + Duration::from_secs(1799));
+        let now = start + Duration::from_mins(30);
+        for id in [10, 11] {
+            assert!(cursor.advance_at([id], now));
+            assert!(cursor.stale_callbacks());
+            assert!(cursor.command_expired("/unlock", Some(1), None));
+            assert!(!cursor.command_expired("/wake", Some(999), Some(1000)));
+            assert_eq!(cursor.poll_timeout(20), 0);
+            assert_eq!(cursor.offset(), id + 1);
+        }
+        assert!(cursor.advance_at([], now));
+        assert!(!cursor.stale_callbacks());
+        assert_eq!(cursor.poll_timeout(20), 20);
+    }
+
+    #[test]
+    fn first_retry_checks_for_an_empty_queue_without_waiting_for_a_new_button() {
+        let mut cursor = UpdateCursor::new(60);
+        let start = Instant::now();
+        cursor.advance_at([], start);
+        cursor.poll_failed(start);
+        assert_eq!(cursor.poll_timeout(20), 0);
+        let recovered = start + Duration::from_mins(30);
+        cursor.advance_at([], recovered);
+        assert_eq!(cursor.poll_timeout(20), 20);
+        cursor.advance_at([1], recovered);
+        assert!(!cursor.stale_callbacks());
+    }
+
+    #[test]
+    fn short_failures_and_healthy_long_polls_keep_buttons_active() {
+        let mut cursor = UpdateCursor::new(60);
+        let start = Instant::now();
+        cursor.advance_at([], start);
+        cursor.poll_failed(start);
+        cursor.advance_at([1], start + Duration::from_secs(59));
+        assert!(!cursor.stale_callbacks());
+        cursor.advance_at([2], start + Duration::from_secs(180));
+        assert!(!cursor.stale_callbacks());
+    }
+
+    #[test]
     fn startup_polls_without_waiting_until_the_first_empty_response() {
-        let mut cursor = UpdateCursor::new();
+        let mut cursor = UpdateCursor::new(60);
         for id in [10, 11] {
             assert_eq!(cursor.poll_timeout(20), 0);
             assert!(!cursor.advance([id]));
@@ -104,7 +192,7 @@ mod tests {
 
     #[test]
     fn after_ota_only_power_is_blocked_until_the_backlog_drains() {
-        let mut cursor = UpdateCursor::new();
+        let mut cursor = UpdateCursor::new(60);
         cursor.advance([]);
         cursor.after_ota();
         for id in [10, 11] {
@@ -135,7 +223,7 @@ mod tests {
     #[test]
     fn first_batch_only_advances_offset() {
         // 起動前に届いた古い命令を実行しない。
-        let mut cursor = UpdateCursor::new();
+        let mut cursor = UpdateCursor::new(60);
         assert!(!cursor.advance([10]));
         assert_eq!(cursor.offset(), 11);
     }
@@ -144,7 +232,7 @@ mod tests {
     fn backlog_drains_before_dispatch() {
         // limit=1 で滞留を1件ずつ吐き出し、空応答で同期完了。
         // 完了前の分は実行しない。
-        let mut cursor = UpdateCursor::new();
+        let mut cursor = UpdateCursor::new(60);
         assert!(!cursor.advance([10]));
         assert!(!cursor.advance([11]));
         assert!(!cursor.advance([]));
@@ -157,7 +245,7 @@ mod tests {
     #[test]
     fn recent_duplicates_do_not_move_the_offset_back() {
         // 重複・古い id でoffsetを戻さない(取りこぼし防止)。
-        let mut cursor = UpdateCursor::new();
+        let mut cursor = UpdateCursor::new(60);
         assert!(!cursor.advance([10]));
         assert!(!cursor.advance([10]));
         assert!(!cursor.advance([9]));
@@ -168,7 +256,7 @@ mod tests {
     fn a_week_without_new_updates_allows_a_lower_sequence() {
         let start = Instant::now();
         let week = Duration::from_hours(168);
-        let mut cursor = UpdateCursor::new();
+        let mut cursor = UpdateCursor::new(60);
         cursor.advance_at([], start);
         assert!(cursor.advance_at([9_000_000], start));
         cursor.advance_at([], start + week / 2);
@@ -187,7 +275,7 @@ mod tests {
     #[test]
     fn empty_first_poll_syncs_immediately() {
         // 滞留が無ければ最初の空応答で同期完了し、次回から処理する。
-        let mut cursor = UpdateCursor::new();
+        let mut cursor = UpdateCursor::new(60);
         assert_eq!(cursor.poll_timeout(5), 0);
         assert!(!cursor.advance([]));
         assert_eq!(cursor.poll_timeout(5), 5);

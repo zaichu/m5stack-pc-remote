@@ -30,6 +30,7 @@ use self::confirmation::Confirmation;
 
 const LOCKED_REPLY: &str = "操作はロック中です。/unlock で解除してから実行してください。";
 const OTA_RETRY: &str = "更新中の電源操作は受け付けません。更新後にもう一度操作してください。";
+const STALE_RETRY: &str = "操作が遅れて届いたため実行しませんでした。もう一度操作してください。";
 
 /// 確認待ちの操作。電源操作(REBOOT/SHUTDOWN)と設定変更(/set_*)とfirmware更新
 /// (/update)が、同じ「単回使用nonce付き確認」フローを共有する。同時に保留できるのは1件のみ。
@@ -238,7 +239,7 @@ pub struct Client {
 impl Client {
     pub fn new(shared: &Shared, boot_notifier: Option<super::Notifier>) -> Self {
         Self {
-            cursor: UpdateCursor::new(),
+            cursor: UpdateCursor::new(shared.config.telegram_confirm_ttl_secs),
             boot_notifier,
             pending_ota_results: Vec::new(),
             pending: Confirmation::default(),
@@ -660,11 +661,21 @@ impl Client {
                 let message_id = callback["message"]["message_id"]
                     .as_i64()
                     .unwrap_or_default();
-                let (text, rows) = self.status_message();
-                if chat_id != 0 && message_id != 0 {
-                    self.api.edit_status(chat_id, message_id, &text, &rows);
+                const RETRY: &str = "状態を更新できませんでした。/status で再取得してください。";
+                if chat_id == 0 || message_id == 0 {
+                    self.api.answer_callback_query(id, RETRY);
+                    return;
                 }
-                self.api.answer_callback_query(id, "最新の状態にしました");
+                let (text, rows) = self.status_message();
+                match self.api.edit_status(chat_id, message_id, &text, &rows) {
+                    Ok(true) => self.api.answer_callback_query(id, "最新の状態にしました"),
+                    Ok(false) => self.api.answer_callback_query(id, "状態に変更はありません"),
+                    Err(e) => {
+                        println!("telegram: editMessageText(status) failed: {e}");
+                        self.api
+                            .answer_callback_query_and_send(id, RETRY, chat_id, RETRY);
+                    }
+                }
             }
             _ if self.cursor.power_blocked() => {
                 self.api
@@ -736,6 +747,17 @@ impl Client {
         let chat_id = callback["message"]["chat"]["id"]
             .as_i64()
             .unwrap_or_default();
+
+        if self.cursor.stale_callbacks()
+            && matches!(
+                parsed,
+                Callback::Status(StatusAction::Wake) | Callback::SetLock(false)
+            )
+        {
+            self.api
+                .answer_callback_query_and_send(&id, STALE_RETRY, chat_id, STALE_RETRY);
+            return;
+        }
 
         let (confirm, target, nonce) = match parsed {
             Callback::Decision {
@@ -862,6 +884,14 @@ impl Client {
         };
         // グループチャットでTelegramが付ける `@botname` suffixを外す。
         let command = command.split('@').next().unwrap_or(command);
+        if self.cursor.command_expired(
+            command,
+            message["date"].as_u64(),
+            bridge_client::unix_now().ok(),
+        ) {
+            self.api.send_message(chat_id, STALE_RETRY);
+            return;
+        }
         self.dispatch_command(chat_id, command, args);
     }
 
@@ -1011,6 +1041,7 @@ impl Client {
         *lock_state(state) = State::Polling;
 
         loop {
+            let started = Instant::now();
             match self.poll_once() {
                 Ok(()) => {
                     backoff = BACKOFF_MIN;
@@ -1018,6 +1049,7 @@ impl Client {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(e) => {
+                    self.cursor.poll_failed(started);
                     println!("telegram poll error: {e}");
                     *lock_state(state) = State::Error;
                     std::thread::sleep(backoff);
