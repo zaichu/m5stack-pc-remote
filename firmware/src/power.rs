@@ -1,0 +1,118 @@
+use std::sync::{Arc, MutexGuard};
+
+use crate::bridge_client::{self, CommandOutcome, PowerAction};
+use crate::{AppConfig, RuntimeSettings, net, telegram};
+
+#[derive(Clone, Copy)]
+pub enum Source {
+    Panel { pc_online: bool },
+    Telegram { blocked: bool },
+    Alexa,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Denied {
+    Locked,
+    Ota,
+}
+
+pub struct PowerController {
+    lock: wake_check::PowerLock,
+    operation: wake_check::OperationLock,
+    config: Arc<AppConfig>,
+    settings: Arc<RuntimeSettings>,
+    pub wake_watch: telegram::SharedWakeWatch,
+    pub sleep_watch: telegram::SharedSleepWatch,
+}
+
+impl PowerController {
+    pub fn new(config: Arc<AppConfig>, settings: Arc<RuntimeSettings>) -> Self {
+        Self {
+            lock: wake_check::PowerLock::default(),
+            operation: wake_check::OperationLock::default(),
+            config,
+            settings,
+            wake_watch: Arc::default(),
+            sleep_watch: Arc::default(),
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.operation.is_locked()
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        self.operation.set(&self.lock, locked);
+    }
+
+    pub fn lock_ota(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock_ota()
+    }
+
+    pub fn execute<T>(
+        &self,
+        source: Source,
+        run: impl FnOnce(Permitted<'_>) -> T,
+    ) -> Result<T, Denied> {
+        match source {
+            Source::Panel { .. } if self.is_locked() => return Err(Denied::Locked),
+            Source::Telegram { blocked: true } => return Err(Denied::Ota),
+            _ => {}
+        }
+        let guard = self.lock.lock_power().ok_or(Denied::Ota)?;
+        // 順番待ちの間に /lock が先に完了することがある。
+        if self.is_locked() {
+            return Err(Denied::Locked);
+        }
+        // 本体は画面の更新まで排他を保つ。遠隔は起動送信後の疎通確認前に解放する。
+        let status = match source {
+            Source::Panel { pc_online } => WakeStatus::Displayed(pc_online),
+            Source::Telegram { .. } | Source::Alexa => WakeStatus::Probe(guard),
+        };
+        Ok(run(Permitted {
+            power: self,
+            status,
+        }))
+    }
+}
+
+enum WakeStatus<'a> {
+    Displayed(bool),
+    Probe(MutexGuard<'a, ()>),
+}
+
+pub struct Permitted<'a> {
+    power: &'a PowerController,
+    status: WakeStatus<'a>,
+}
+
+impl Permitted<'_> {
+    pub fn wake(self) -> bool {
+        let power = self.power;
+        if let Err(e) =
+            net::send_wake_on_lan(&power.config.pc_mac_address, power.settings.wol_port())
+        {
+            println!("WOL failed: {e}");
+            return false;
+        }
+        println!("WOL sent");
+        let online = match self.status {
+            WakeStatus::Displayed(online) => online,
+            WakeStatus::Probe(guard) => {
+                drop(guard);
+                net::check_pc_online(&power.settings.pc_status_addr(), net::STATUS_PROBE_TIMEOUT)
+            }
+        };
+        telegram::begin_wake_watch(&power.wake_watch, online);
+        true
+    }
+
+    pub fn command(self, action: PowerAction) -> CommandOutcome {
+        let address = self.power.settings.pc_ip_address();
+        let outcome = bridge_client::send_command(action, &self.power.config, &address);
+        if action == PowerAction::Sleep && matches!(outcome, CommandOutcome::Accepted) {
+            telegram::begin_sleep_watch(&self.power.sleep_watch);
+        }
+        outcome
+    }
+}

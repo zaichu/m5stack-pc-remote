@@ -5,6 +5,7 @@ mod bridge_client;
 mod net;
 mod online_services;
 mod ota;
+mod power;
 mod settings;
 mod telegram;
 mod telegram_root_ca;
@@ -33,6 +34,7 @@ use backlight::{Action as BacklightAction, SLEEP_TIMEOUT};
 use board::{DISPLAY_HEIGHT, DISPLAY_WIDTH, DisplayPins};
 use bridge_client::{CommandOutcome, PowerAction};
 use online_services::OnlineServices;
+use power::{Denied, Permitted, PowerController, Source};
 use settings::RuntimeSettings;
 use ui::{Status, TelegramState};
 
@@ -69,11 +71,7 @@ struct Shared {
     /// Telegramから実行時に変更できる設定値(pc_ip_address/wol_port/brightness)。
     /// AppConfigは起動時の読み取り専用スナップショットのまま残す。
     settings: Arc<RuntimeSettings>,
-    /// UI操作とTelegram操作からの電源操作を直列化する。
-    power_lock: telegram::PowerLock,
-    /// Telegramの /lock で操作を止められるようにする。パネル操作にも効かせるため
-    /// UIループとTelegramスレッドで共有する。
-    operation_lock: telegram::OperationLock,
+    power: Arc<PowerController>,
     telegram_state: Arc<Mutex<telegram::State>>,
     /// Telegramのpollingスレッドと通知スレッドで共有するTLS直列化ロック。
     /// mbedTLSは実質同時1本のため、両スレッドへ同じものを渡す(Issue #127)。
@@ -82,13 +80,6 @@ struct Shared {
     /// I2Cドライバ自体は共有せず、読み取り結果の値だけを渡す(Issue #153)。
     /// 初期値はNoneで、最初の読み取りが終わるまでの `/status` は「不明」と出す。
     battery: telegram::SharedBattery,
-    /// 起動指示後の待機開始時刻。画面ボタンからはUIループ、`/wake` からは
-    /// pollingスレッドが書き、UIループのSTATUS確認で読む(Issue #182)。
-    /// 初期値はNone(待機なし)。
-    wake_watch: telegram::SharedWakeWatch,
-    /// スリープ指示後のオフ通知の抑止状態。`/sleep` 受理でpollingスレッドが書き、
-    /// UIループのSTATUS確認で読む(Issue #217)。初期値は抑止なし。
-    sleep_watch: telegram::SharedSleepWatch,
 }
 
 /// UIループの状態。
@@ -155,15 +146,12 @@ impl<'d> App<'d> {
             status_target_text: settings.pc_status_addr(),
             applied_brightness: settings.brightness_percent(),
             shared: Shared {
+                power: Arc::new(PowerController::new(app_config.clone(), settings.clone())),
                 config: app_config,
                 settings,
-                power_lock: Arc::default(),
-                operation_lock: telegram::OperationLock::default(),
                 telegram_state: Arc::new(Mutex::new(telegram::State::Disabled)),
                 https_lock: Arc::new(Mutex::new(())),
                 battery: Arc::new(Mutex::new(None)),
-                wake_watch: Arc::new(Mutex::new(None)),
-                sleep_watch: Arc::new(Mutex::new(wake_check::SleepWatch::idle())),
             },
             display,
             status: Status {
@@ -428,7 +416,7 @@ impl<'d> App<'d> {
     fn notify_pc_state(&mut self, now_online: bool, notifier: Option<&telegram::Notifier>) {
         // 単調時計の経過秒で判定する(NTPに依存しない)。成功時は所要時間付きで
         // 送り、安定通知側を既済に進める(10秒後の通知と二重にしない)。
-        let wake_notice = telegram::poll_wake_watch(&self.shared.wake_watch, now_online);
+        let wake_notice = telegram::poll_wake_watch(&self.shared.power.wake_watch, now_online);
         let wake_succeeded = matches!(wake_notice, Some((wake_check::WakeNotice::Succeeded, _)));
         // 成功時は安定通知側を既済に進めたため、下の安定通知は回さない。
         // そうしないと10秒後に同じオンが「PCが起動しました。」として
@@ -456,7 +444,7 @@ impl<'d> App<'d> {
         // 同じオンを送らない(上の `wake_succeeded` 判定で既済化済み)。
         // **ガードは `poll_sleep_watch` の中で一度だけ取り、その中で
         // `poll`→書き戻しまで行う。**
-        let suppress_off = telegram::poll_sleep_watch(&self.shared.sleep_watch, now_online);
+        let suppress_off = telegram::poll_sleep_watch(&self.shared.power.sleep_watch, now_online);
         let (next_stable, should_notify) =
             self.stable_notify
                 .poll(now_online, wake_succeeded, suppress_off);
@@ -470,7 +458,7 @@ impl<'d> App<'d> {
 
     fn sync_lock_indicator(&mut self) -> Result<(), Box<dyn Error>> {
         // ロック状態はTelegramスレッド側から変わるので、画面表示へ反映する。
-        let now_locked = self.shared.operation_lock.is_locked();
+        let now_locked = self.shared.power.is_locked();
         if now_locked != self.status.locked {
             self.status.locked = now_locked;
             // Calendar滞在中もLOCK表示とボタンの有効・無効表示を追随させる。
@@ -569,65 +557,27 @@ impl<'d> App<'d> {
             }
             Screen::Confirm(_) => ui::OK_BUTTON.contains(x, y),
         };
-        let power_lock = Arc::clone(&self.shared.power_lock);
-        let _guard = if power_button_tapped {
-            if self.shared.operation_lock.is_locked() {
-                return self.reject_power(LOCKED_TOAST);
-            }
-            let Some(guard) = power_lock.lock_power() else {
-                return self.reject_power("OTA busy, retry later");
+        if power_button_tapped {
+            let power = Arc::clone(&self.shared.power);
+            let source = Source::Panel {
+                pc_online: self.status.pc_online,
             };
-            // 通常操作の順番待ちの間に /lock された場合も実行しない。
-            if self.shared.operation_lock.is_locked() {
-                return self.reject_power(LOCKED_TOAST);
-            }
-            Some(guard)
-        } else {
-            None
-        };
-
-        match self.screen {
-            // 電源ボタン行はMain/Calendarで共通のため、電源操作はまとめて
-            // 処理し、画面固有の遷移(時計帯・BACK)だけ分ける。
-            Screen::Main | Screen::Calendar => self.handle_main_tap(x, y, notifier),
-            Screen::Confirm(action) => self.handle_confirm_tap(action, x, y, notifier),
+            return match power.execute(source, |permit| {
+                self.handle_power_tap(permit, x, y, notifier)
+            }) {
+                Ok(result) => result,
+                Err(Denied::Locked) => self.reject_power(LOCKED_TOAST),
+                Err(Denied::Ota) => self.reject_power("OTA busy, retry later"),
+            };
         }
-    }
 
-    fn handle_main_tap(
-        &mut self,
-        x: i32,
-        y: i32,
-        notifier: Option<&telegram::Notifier>,
-    ) -> Result<LoopAction, Box<dyn Error>> {
-        if ui::WAKE_BUTTON.contains(x, y) {
-            println!("WAKE tapped at x={x} y={y}");
-            self.show_toast(toast_expiry::SENDING_TEXT.to_string());
-            self.refresh_current_screen()?;
-            let (toast, report) = match net::send_wake_on_lan(
-                &self.shared.config.pc_mac_address,
-                self.shared.settings.wol_port(),
-            ) {
-                Ok(()) => {
-                    println!("WOL sent");
-                    // 画面のトーストはASCIIフォントのため英語のまま。
-                    telegram::begin_wake_watch(&self.shared.wake_watch, self.status.pc_online);
-                    ("Magic packet sent", wake_check::wake_request_text())
-                }
-                Err(e) => {
-                    println!("WOL failed: {e}");
-                    ("WOL failed", wake_check::wake_request_failed_text())
-                }
-            };
-            notify_panel_action(notifier, report);
-            self.show_toast(toast.to_string());
-            self.refresh_current_screen()?;
-        } else if self.status.pc_online && ui::REBOOT_BUTTON.contains(x, y) {
-            self.screen = Screen::Confirm(PowerAction::Reboot);
-            ui::draw_confirm(&mut self.display, PowerAction::Reboot)?;
-        } else if self.status.pc_online && ui::SHUTDOWN_BUTTON.contains(x, y) {
-            self.screen = Screen::Confirm(PowerAction::Shutdown);
-            ui::draw_confirm(&mut self.display, PowerAction::Shutdown)?;
+        if let Screen::Confirm(action) = self.screen {
+            if ui::CANCEL_BUTTON.contains(x, y) {
+                println!("{} cancelled", action.slug());
+                self.screen = Screen::Main;
+                self.toast_text = None;
+                self.refresh_main()?;
+            }
         } else if matches!(self.screen, Screen::Main) && ui::CLOCK_TAP_ZONE.contains(x, y) {
             // 時計帯タップでCalendar画面へ(Issue #173)。
             // 電源操作ではないためLOCK中でも許可する。
@@ -648,53 +598,72 @@ impl<'d> App<'d> {
         Ok(LoopAction::Proceed)
     }
 
-    fn handle_confirm_tap(
+    fn handle_power_tap(
         &mut self,
-        action: PowerAction,
+        permit: Permitted<'_>,
         x: i32,
         y: i32,
         notifier: Option<&telegram::Notifier>,
     ) -> Result<LoopAction, Box<dyn Error>> {
-        if ui::CANCEL_BUTTON.contains(x, y) {
-            println!("{} cancelled", action.slug());
-            self.screen = Screen::Main;
-            self.toast_text = None;
-            self.refresh_main()?;
-        } else if ui::OK_BUTTON.contains(x, y) {
-            println!("{} confirmed", action.slug());
-            let pc_ip_address = self.shared.settings.pc_ip_address();
-            self.screen = Screen::Main;
-            self.show_toast(toast_expiry::SENDING_TEXT.to_string());
-            self.refresh_main()?;
-            let (toast, report) = match bridge_client::send_command(
-                action,
-                self.shared.config.as_ref(),
-                &pc_ip_address,
-            ) {
-                CommandOutcome::Accepted => (
-                    "Command accepted".to_string(),
-                    bridge_client::accepted_text(action),
-                ),
-                CommandOutcome::Rejected(code) => (
-                    format!("Command rejected ({code})"),
-                    bridge_client::rejected_text(action, code),
-                ),
-                CommandOutcome::Failed(e) => {
-                    println!("bridge command failed: {e}");
-                    (
-                        toast_expiry::send_failed_text(toast_expiry::is_bridge_unreachable(
-                            &e.to_string(),
-                        ))
-                        .to_string(),
-                        bridge_client::failed_text(action),
-                    )
-                }
-            };
-            notify_panel_action(notifier, &report);
-            self.show_toast(toast);
-            self.screen = Screen::Main;
-            self.refresh_main()?;
+        if let Screen::Confirm(action) = self.screen {
+            return self.send_confirmed(permit, action, notifier);
         }
+        if ui::WAKE_BUTTON.contains(x, y) {
+            println!("WAKE tapped at x={x} y={y}");
+            self.show_toast(toast_expiry::SENDING_TEXT.to_string());
+            self.refresh_current_screen()?;
+            let (toast, report) = if permit.wake() {
+                ("Magic packet sent", wake_check::wake_request_text())
+            } else {
+                ("WOL failed", wake_check::wake_request_failed_text())
+            };
+            notify_panel_action(notifier, report);
+            self.show_toast(toast.to_string());
+            self.refresh_current_screen()?;
+        } else if self.status.pc_online && ui::REBOOT_BUTTON.contains(x, y) {
+            self.screen = Screen::Confirm(PowerAction::Reboot);
+            ui::draw_confirm(&mut self.display, PowerAction::Reboot)?;
+        } else if self.status.pc_online && ui::SHUTDOWN_BUTTON.contains(x, y) {
+            self.screen = Screen::Confirm(PowerAction::Shutdown);
+            ui::draw_confirm(&mut self.display, PowerAction::Shutdown)?;
+        }
+        Ok(LoopAction::Proceed)
+    }
+
+    fn send_confirmed(
+        &mut self,
+        permit: Permitted<'_>,
+        action: PowerAction,
+        notifier: Option<&telegram::Notifier>,
+    ) -> Result<LoopAction, Box<dyn Error>> {
+        println!("{} confirmed", action.slug());
+        self.screen = Screen::Main;
+        self.show_toast(toast_expiry::SENDING_TEXT.to_string());
+        self.refresh_main()?;
+        let (toast, report) = match permit.command(action) {
+            CommandOutcome::Accepted => (
+                "Command accepted".to_string(),
+                bridge_client::accepted_text(action),
+            ),
+            CommandOutcome::Rejected(code) => (
+                format!("Command rejected ({code})"),
+                bridge_client::rejected_text(action, code),
+            ),
+            CommandOutcome::Failed(e) => {
+                println!("bridge command failed: {e}");
+                (
+                    toast_expiry::send_failed_text(toast_expiry::is_bridge_unreachable(
+                        &e.to_string(),
+                    ))
+                    .to_string(),
+                    bridge_client::failed_text(action),
+                )
+            }
+        };
+        notify_panel_action(notifier, &report);
+        self.show_toast(toast);
+        self.screen = Screen::Main;
+        self.refresh_main()?;
         Ok(LoopAction::Proceed)
     }
 
