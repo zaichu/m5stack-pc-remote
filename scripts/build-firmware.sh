@@ -42,8 +42,14 @@ fi
 # build-dependency(partition-defaults) の実行順序に依存せず、Cargo 起動前に
 # 必ず存在するようにする(Issue #213/#267)。Cargo の並列ビルドで生成より先に
 # esp-idf-sys が読んでも問題ない。
-printf 'CONFIG_PARTITION_TABLE_CUSTOM=y\nCONFIG_PARTITION_TABLE_CUSTOM_FILENAME="%s/partitions.csv"\n' \
-  "$firmware_dir" > "$firmware_dir/sdkconfig.partition-table.defaults"
+generated="$firmware_dir/sdkconfig.partition-table.defaults"
+# esp-idf-sys は CSV を直接監視しないため、定義の変更をコメントで伝える。
+partition_rows=$(sed 's/^/# /' "$firmware_dir/partitions.csv")
+printf -v defaults 'CONFIG_PARTITION_TABLE_CUSTOM=y\nCONFIG_PARTITION_TABLE_CUSTOM_FILENAME="%s/partitions.csv"\n%s\n' \
+  "$firmware_dir" "$partition_rows"
+if ! cmp -s "$generated" <(printf '%s' "$defaults"); then
+  printf '%s' "$defaults" > "$generated"
+fi
 
 # espupが出力する環境変数を読み、esp-idf-sys build scriptからXtensa toolchainを見えるようにする。
 if [[ -f "$HOME/export-esp.sh" ]]; then
