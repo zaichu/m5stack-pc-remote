@@ -221,6 +221,7 @@ pub struct Client {
     /// hostテストで取りこぼしなしを固定する。
     cursor: UpdateCursor,
     boot_notifier: Option<super::Notifier>,
+    pending_ota_results: Vec<(i64, String)>,
     pending: Confirmation<PendingKind>,
     /// 設定変更ボタンを押した後、値の入力を待っている項目。
     pending_input: Option<PendingInput>,
@@ -244,6 +245,7 @@ impl Client {
         Self {
             cursor: UpdateCursor::new(),
             boot_notifier,
+            pending_ota_results: Vec::new(),
             pending: Confirmation::default(),
             pending_input: None,
             power_lock: Arc::clone(&shared.power_lock),
@@ -424,7 +426,7 @@ impl Client {
     /// 操作ロックを切り替える。ロック時は保留中の確認と入力待ちも捨てる
     /// (ロック直前に発行したものを解除後に使い回せてしまうのを防ぐ)。
     fn set_operation_lock(&mut self, locked: bool) {
-        self.operation_lock.set(locked);
+        self.operation_lock.set(&self.power_lock, locked);
         if locked {
             self.pending.clear();
             self.pending_input = None;
@@ -910,14 +912,22 @@ impl Client {
                 .iter()
                 .map(|item| item["update_id"].as_i64().unwrap_or_default()),
         );
+        // 通知を見てすぐに届く操作を受け付けられるよう、最初の空応答を待つ。
         if !dispatch {
-            // 通知直後の操作を読み捨てないよう、最初の空応答を待つ。
-            if results.is_empty()
-                && let Some(notifier) = self.boot_notifier.take()
-            {
-                notifier.notify(super::boot_notification_text());
+            if results.is_empty() {
+                let text = super::boot_notification_text();
+                if let Some(notifier) = self.boot_notifier.take() {
+                    notifier.notify(text);
+                } else if let Some(chat_id) = allowed_chat_id(self.config.as_ref()) {
+                    self.api.send_message(chat_id, &text);
+                }
             }
             return;
+        }
+        if results.is_empty() {
+            for (chat_id, result) in std::mem::take(&mut self.pending_ota_results) {
+                self.api.send_message(chat_id, &result);
+            }
         }
         for item in results {
             // 受信した種類だけ残す。本文やnonceは出さない。
@@ -1024,10 +1034,10 @@ impl Client {
         let parsed: Value = serde_json::from_slice(&body)?;
         // `result` が配列でない応答(APIエラー本文など)を空扱いで握り潰すと、
         // 異常に気づけないまま無言で回り続ける。エラーにしてbackoffへ回す。
-        let Some(results) = parsed["result"].as_array().cloned() else {
+        let Some(results) = parsed["result"].as_array() else {
             return Err("getUpdates response has no result array".into());
         };
-        self.process_updates(&results);
+        self.process_updates(results);
         Ok(())
     }
 

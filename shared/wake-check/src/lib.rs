@@ -3,7 +3,8 @@
 //! テストする(`shared/*` 共通の方針)。時刻は扱わず単調時計の経過秒だけを受け取る
 //! (NTP未同期でも壊れない)。
 
-use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
 /// 起動指示後にPCがオンになるのを待つ期限(秒)。
 /// Windows起動1〜2分 + STATUS安定判定20秒 + bridge起動のばらつきを見込んだ3分。
@@ -441,6 +442,28 @@ impl PowerAction {
     }
 }
 
+/// 操作ロック。有効な間はWAKE / REBOOT / SHUTDOWN / SLEEPを一切実行しない。
+/// Telegramの `/lock` `/unlock` で切り替え、本体パネル操作にも効く。
+///
+/// 状態はメモリ上だけで保持し、M5Stackを再起動すると解除される。再起動できる
+/// 位置に居るなら本人が近くに居るとみなせるため、永続化はしない。
+#[derive(Clone, Default)]
+pub struct OperationLock(Arc<AtomicBool>);
+
+impl OperationLock {
+    pub fn is_locked(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn set(&self, power_lock: &PowerLock, locked: bool) {
+        let _guard = power_lock
+            .power
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.0.store(locked, Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub struct PowerLock {
     power: Mutex<()>,
@@ -465,9 +488,48 @@ impl PowerLock {
 
 #[cfg(test)]
 mod power_action_tests {
-    use super::{PowerAction, PowerLock};
+    use super::{OperationLock, PowerAction, PowerLock};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn operation_lock_waits_for_power_send() {
+        let power = PowerLock::default();
+        let operation = OperationLock::default();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let sending = power.lock_power().unwrap();
+            scope.spawn(|| {
+                operation.set(&power, true);
+                tx.send(()).unwrap();
+            });
+            assert_eq!(
+                rx.recv_timeout(Duration::from_millis(50)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert!(!operation.is_locked());
+            drop(sending);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(operation.is_locked());
+        });
+    }
+
+    #[test]
+    fn operation_lock_does_not_wait_for_ota() {
+        let power = PowerLock::default();
+        let operation = OperationLock::default();
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let ota = power.lock_ota();
+            scope.spawn(|| {
+                operation.set(&power, true);
+                tx.send(operation.is_locked()).unwrap();
+            });
+            let locked = rx.recv_timeout(Duration::from_secs(2));
+            drop(ota);
+            assert_eq!(locked, Ok(true));
+        });
+    }
 
     #[test]
     fn power_during_ota_is_rejected_and_can_be_retried_afterwards() {
