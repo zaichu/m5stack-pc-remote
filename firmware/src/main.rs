@@ -5,6 +5,7 @@ mod bridge_client;
 mod net;
 mod online_services;
 mod ota;
+mod pc_monitor;
 mod power;
 mod settings;
 mod telegram;
@@ -33,6 +34,7 @@ use app_config::AppConfig;
 use backlight::{Action as BacklightAction, SLEEP_TIMEOUT};
 use board::{DISPLAY_HEIGHT, DISPLAY_WIDTH, DisplayPins};
 use bridge_client::{CommandOutcome, PowerAction};
+use notify_stable::StableNotify;
 use online_services::OnlineServices;
 use power::{Denied, Permitted, PowerController, Source};
 use settings::RuntimeSettings;
@@ -106,10 +108,6 @@ struct App<'d> {
     /// DNSを試したか。未試行と解決失敗を区別し、失敗後の再解決で
     /// UIループを止め続けないための旗。
     status_dns_tried: bool,
-    /// 画面表示とは別に持ち、瞬断での連投を防ぐ。起動直後の最初の観測は通知せず
-    /// 基準値として取り込む(そうしないと再起動のたびに通知が飛ぶ)。
-    /// 判定はhostテスト済みの `notify_stable::StableNotify::poll` に寄せる。
-    stable_notify: notify_stable::StableNotify,
     /// OTA後の新slotをvalidとマークしたか。Wi-Fi接続中にSTATUS周期(10秒)で
     /// 再試行する。一時的な接続失敗だけで正常firmwareを戻さないため。
     /// `mark_app_valid_after_self_test` は未pendingの通常起動ではno-opなので、
@@ -169,7 +167,6 @@ impl<'d> App<'d> {
             status_at: now,
             status_targets: Vec::new(),
             status_dns_tried: false,
-            stable_notify: notify_stable::StableNotify::new(),
             ota_validated: false,
             battery_at: now,
             battery_fast_at: now,
@@ -413,45 +410,18 @@ impl<'d> App<'d> {
         Ok(())
     }
 
-    fn notify_pc_state(&mut self, now_online: bool, notifier: Option<&telegram::Notifier>) {
-        // 単調時計の経過秒で判定する(NTPに依存しない)。成功時は所要時間付きで
-        // 送り、安定通知側を既済に進める(10秒後の通知と二重にしない)。
-        let wake_notice = telegram::poll_wake_watch(&self.shared.power.wake_watch, now_online);
-        let wake_succeeded = matches!(wake_notice, Some((wake_check::WakeNotice::Succeeded, _)));
-        // 成功時は安定通知側を既済に進めたため、下の安定通知は回さない。
-        // そうしないと10秒後に同じオンが「PCが起動しました。」として
-        // もう一度飛ぶ。
-        match wake_notice {
-            Some((wake_check::WakeNotice::Succeeded, elapsed_secs)) => {
-                self.stable_notify.notified_online = Some(true);
-                self.stable_notify.notify_streak = 0;
-                if let Some(notifier) = notifier {
-                    // 文言の正本は `wake_check::wake_succeeded_text`。
-                    notifier.notify(wake_check::wake_succeeded_text(elapsed_secs));
-                }
-            }
-            Some((wake_check::WakeNotice::TimedOut, elapsed_secs)) => {
-                if let Some(notifier) = notifier {
-                    // 文言の正本は `wake_check::wake_timed_out_text`。
-                    notifier.notify(wake_check::wake_timed_out_text(elapsed_secs));
-                }
-            }
-            None => {}
+    fn notify_pc_state(&self, now_online: bool, notifier: Option<&telegram::Notifier>) {
+        let notices = self.shared.power.observe(now_online);
+        let Some(notifier) = notifier else {
+            return;
+        };
+        if let Some((notice, elapsed)) = notices.wake {
+            notifier.notify(match notice {
+                wake_check::WakeNotice::Succeeded => wake_check::wake_succeeded_text(elapsed),
+                wake_check::WakeNotice::TimedOut => wake_check::wake_timed_out_text(elapsed),
+            });
         }
-
-        // 安定通知の判定(`notify_stable::StableNotify::poll`、Issue #217の抑止を含む)は
-        // 純粋ロジックに寄せ、ここでは送信だけ行う。起動成功通知で既済のときは
-        // 同じオンを送らない(上の `wake_succeeded` 判定で既済化済み)。
-        // **ガードは `poll_sleep_watch` の中で一度だけ取り、その中で
-        // `poll`→書き戻しまで行う。**
-        let suppress_off = telegram::poll_sleep_watch(&self.shared.power.sleep_watch, now_online);
-        let (next_stable, should_notify) =
-            self.stable_notify
-                .poll(now_online, wake_succeeded, suppress_off);
-        self.stable_notify = next_stable;
-        if should_notify && let Some(notifier) = notifier {
-            // 状態表示(オン/オフ)ではなく出来事(起動/停止)で通知する。
-            // 文言の正本は `net::pc_state_notification_ja`。
+        if notices.notify_change {
             notifier.notify(net::pc_state_notification_ja(now_online).to_string());
         }
     }
