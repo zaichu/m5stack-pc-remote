@@ -56,6 +56,16 @@ Windows Firewall受信許可ルールも作成します(Windows Firewallは既�
 .\install.ps1 -Start
 ```
 
+既存のサービスには、リポジトリの `m5stack-pc-bridge` ディレクトリから管理者PowerShellで
+次のコマンドを実行すると、実行ファイルや設定ファイルを置き換えずに復旧設定だけを適用できます。
+
+```powershell
+.\update-bridge.ps1 -RecoveryOnly
+```
+
+次回のWindows起動から、待受ポートの確保に失敗して異常停止を報告した場合も
+5秒後にサービスを再起動します。手動の正常停止は対象外です。
+
 Serviceの状態確認・手動での起動/停止:
 
 ```powershell

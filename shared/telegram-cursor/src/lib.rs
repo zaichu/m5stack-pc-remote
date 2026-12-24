@@ -2,6 +2,11 @@
 //! `firmware` はESP32専用でhostビルドできないため、取りこぼしが起きないこと
 //! (offset の進め方)だけを分離してhostでテストする(`shared/*` 共通の方針)。
 
+use std::time::{Duration, Instant};
+
+// Telegram は新着が1週間ないと次の update_id をランダムに選び直す。
+const ID_RESET_INTERVAL: Duration = Duration::from_hours(7 * 24);
+
 /// 1回の `getUpdates` で取る件数。
 /// 1件ずつ取り切ることで応答全体を小さく保ち、ESP32のヒープピークを下げる。
 /// 取りこぼしは起きない(offsetは処理した分だけ進み、次回pollで続きを取る)。
@@ -17,6 +22,7 @@ pub const GET_UPDATES_MAX_BYTES: usize = 32 * 1024;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UpdateCursor {
     next_offset: i64,
+    last_update_at: Option<Instant>,
     synced: bool,
     draining_after_ota: bool,
 }
@@ -54,11 +60,20 @@ impl UpdateCursor {
     where
         I: IntoIterator<Item = i64>,
     {
+        self.advance_at(update_ids, Instant::now())
+    }
+
+    fn advance_at(&mut self, update_ids: impl IntoIterator<Item = i64>, now: Instant) -> bool {
         let mut empty = true;
         for id in update_ids {
             empty = false;
-            if id >= self.next_offset {
+            if id >= self.next_offset
+                || self
+                    .last_update_at
+                    .is_some_and(|last| now.duration_since(last) >= ID_RESET_INTERVAL)
+            {
                 self.next_offset = id + 1;
+                self.last_update_at = Some(now);
             }
         }
         let dispatch = self.synced;
@@ -140,13 +155,33 @@ mod tests {
     }
 
     #[test]
-    fn offset_never_goes_back() {
+    fn recent_duplicates_do_not_move_the_offset_back() {
         // 重複・古い id でoffsetを戻さない(取りこぼし防止)。
         let mut cursor = UpdateCursor::new();
         assert!(!cursor.advance([10]));
         assert!(!cursor.advance([10]));
         assert!(!cursor.advance([9]));
         assert_eq!(cursor.offset(), 11);
+    }
+
+    #[test]
+    fn a_week_without_new_updates_allows_a_lower_sequence() {
+        let start = Instant::now();
+        let week = Duration::from_hours(168);
+        let mut cursor = UpdateCursor::new();
+        cursor.advance_at([], start);
+        assert!(cursor.advance_at([9_000_000], start));
+        cursor.advance_at([], start + week / 2);
+        let just_before = week.checked_sub(Duration::from_secs(1)).unwrap();
+        cursor.advance_at([8_999_999], start + just_before);
+        assert_eq!(cursor.offset(), 9_000_001);
+
+        assert!(cursor.advance_at([3_000_000], start + week));
+        assert_eq!(cursor.offset(), 3_000_001);
+        cursor.advance_at([2_999_999], start + week);
+        assert_eq!(cursor.offset(), 3_000_001);
+        assert!(cursor.advance_at([3_000_001], start + week));
+        assert_eq!(cursor.offset(), 3_000_002);
     }
 
     #[test]

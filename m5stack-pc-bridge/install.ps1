@@ -196,6 +196,7 @@ $binaryPathName = "`"$installedExePath`""
 $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existingService) {
     sc.exe config $ServiceName binPath= $binaryPathName start= auto | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed: $LASTEXITCODE" }
     Write-Host "既存のServiceを更新しました: $ServiceName"
 } else {
     New-Service `
@@ -207,9 +208,7 @@ if ($existingService) {
     Write-Host "Serviceを登録しました: $ServiceName"
 }
 
-# 異常終了時は自動再起動する(New-Service/Set-Serviceにrecovery設定のcmdletが無いためsc.exeを使う)。
-# reset=86400: 24時間無事故が続いたら失敗カウントを0に戻す。
-sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+& "$PSScriptRoot\update-bridge.ps1" -RecoveryOnly -ServiceName $ServiceName
 
 Write-Host "Service: $ServiceName"
 Write-Host "Install dir: $InstallDir"
