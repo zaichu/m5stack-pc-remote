@@ -20,9 +20,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         String::from("CONFIG_PARTITION_TABLE_CUSTOM=y\nCONFIG_PARTITION_TABLE_CUSTOM_FILENAME=\"");
     defaults.push_str(&partition_table.display().to_string());
     defaults.push_str("\"\n");
+    // esp-idf-sys が監視する defaults に、build-firmware.sh と同じ形で CSV を含める。
+    for row in fs::read_to_string(&partition_table)?.split_terminator('\n') {
+        defaults.push_str("# ");
+        defaults.push_str(row);
+        defaults.push('\n');
+    }
 
     let generated = firmware_dir.join("sdkconfig.partition-table.defaults");
-    fs::write(&generated, defaults)?;
+    if fs::read(&generated).as_deref().ok() != Some(defaults.as_bytes()) {
+        fs::write(&generated, defaults)?;
+    }
     println!("cargo:rerun-if-changed={}", generated.display());
     Ok(())
 }
