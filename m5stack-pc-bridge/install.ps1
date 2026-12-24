@@ -185,6 +185,13 @@ if (-not (Get-NetFirewallRule -DisplayName $firewallRuleName -ErrorAction Silent
     Write-Host "Firewall rule already exists: $firewallRuleName"
 }
 
+foreach ($rule in Get-NetFirewallRule -DisplayName "m5stack-pc-bridge inbound *") {
+    if ($rule.DisplayName -cmatch '\Am5stack-pc-bridge inbound ([1-9][0-9]{0,4})\z' -and
+        [int]$Matches[1] -le 65535 -and $rule.DisplayName -cne $firewallRuleName) {
+        Remove-NetFirewallRule -Name $rule.Name
+    }
+}
+
 $binaryPathName = "`"$installedExePath`""
 $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
 if ($existingService) {
