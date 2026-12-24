@@ -10,7 +10,7 @@
 #   2. bridge実行ファイル横の firmware.bin / firmware.version の存在
 #   3. イメージの妥当性(magic 0xE9、ota_0サイズ)
 #   4. 署名付き GET /firmware/manifest の応答と突き合わせ
-#   5. 配信版が現在動いている版と違うこと(警告のみ)
+#   5. firmware/dist があれば配置ファイルと配信版の一致
 #
 # secretの扱い:
 #   bridge_shared_secret / shared_secret / telegram_bot_token の値は
@@ -33,8 +33,8 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 firmware_config="$repo_root/firmware/config.toml"
 bridge_config="$repo_root/m5stack-pc-bridge/config.toml"
 partitions_csv="$repo_root/firmware/partitions.csv"
-firmware_cargo="$repo_root/firmware/Cargo.toml"
 dist_bin="$repo_root/firmware/dist/firmware.bin"
+dist_version="$repo_root/firmware/dist/firmware.version"
 
 default_bridge_url="http://127.0.0.1:18080"
 
@@ -197,7 +197,9 @@ else
   if [[ -f "$delivery_dir/firmware.bin" ]]; then
     delivery_bin="$delivery_dir/firmware.bin"
     pass "firmware.bin あり ($delivery_dir)。"
-    if [[ -f "$delivery_version" ]]; then
+    if [[ -f "$dist_version" ]] && ! cmp -s "$dist_version" "$delivery_version"; then
+      fail "配置済みfirmware.version が firmware/dist/firmware.version と一致しません。"
+    elif [[ -f "$delivery_version" ]]; then
       pass "firmware.version あり ($delivery_dir)。"
     else
       warn "firmware.version がありません。manifestのversionは \"unknown\" になります(配信自体は可能です)。"
@@ -297,8 +299,8 @@ PYEOF
       else
         fail "サイズ ${image_size} bytes が ota_0 ${ota0_size} bytes を超えています。"
       fi
-      if [[ "$dist_match" == "no" ]]; then
-        warn "配置済みfirmware.bin が firmware/dist/firmware.bin と異なります。古いビルドを置いたままかもしれません。"
+      if [[ -f "$dist_bin" && "$dist_match" != "yes" ]]; then
+        fail "配置済みfirmware.bin が firmware/dist/firmware.bin と一致しません。"
       fi
       ;;
     empty)
@@ -310,14 +312,13 @@ PYEOF
   esac
 fi
 
-# ---- 4. bridgeの応答 + 5. 版の違い ----
+# ---- 4. bridgeの応答 + 5. 配信版の照合 ----
 # 署名付き GET /firmware/manifest を送り、200・sha256/size突き合わせ・manifest署名
-# を検証する。版の比較は警告に留める。secretは python3 の中だけで使う。
-manifest_out="$(python3 - "$bridge_config" "$bridge_url" "$delivery_bin" "$firmware_cargo" <<'PYEOF' || true
+# を検証する。secretは python3 の中だけで使う。
+manifest_out="$(python3 - "$bridge_config" "$bridge_url" "$delivery_bin" <<'PYEOF' || true
 import hashlib
 import hmac
 import json
-import re
 import secrets
 import sys
 import time
@@ -351,18 +352,8 @@ def manifest_signature(secret, version, size, sha256, created_at):
     return hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
 
 
-def local_version(cargo_path):
-    try:
-        with open(cargo_path, encoding="utf-8") as f:
-            text = f.read()
-    except OSError:
-        return None
-    match = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
-    return match.group(1) if match else None
-
-
 def main():
-    config_path, base_url, bin_path, cargo_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+    config_path, base_url, bin_path = sys.argv[1:]
     secret = load_bridge_secret(config_path)
     if secret is None:
         print("MANIFEST_CHECK=config-unreadable")
@@ -419,14 +410,6 @@ def main():
         return
     print("MANIFEST_CHECK=ok")
     print(f"MANIFEST_VERSION={version}")
-    current = local_version(cargo_path)
-    if current is None or version == "unknown":
-        # firmware.version 未配置時は版比較ができない。
-        print("VERSION_CHECK=unknown")
-    elif version == current:
-        print("VERSION_CHECK=same")
-    else:
-        print("VERSION_CHECK=different")
     # sha256/sizeの突き合わせは配置ファイルを正とする。配置場所不明なら比較不可。
     # bridgeが配信中でも、手元の配置場所を特定できなければ何を焼くか
     # 検証できないため、ここでは突き合わせ不可として落とす(fail-closed)。
@@ -461,7 +444,6 @@ PYEOF
 manifest_check="$(parse_kv "$manifest_out" MANIFEST_CHECK)"
 file_match="$(parse_kv "$manifest_out" FILE_MATCH)"
 manifest_version="$(parse_kv "$manifest_out" MANIFEST_VERSION)"
-version_check="$(parse_kv "$manifest_out" VERSION_CHECK)"
 case "$manifest_check" in
   ok)
     pass "GET /firmware/manifest が200を返し、manifest署名が有効です (version=${manifest_version:-?})。"
@@ -503,21 +485,13 @@ if [[ "$manifest_check" == "ok" ]]; then
       fail "配置firmware.binとの突き合わせができませんでした。"
       ;;
   esac
-  # 5. 版の違い。同一版の更新は無意味なため警告する(失敗にはしない)。
-  # 実機の版を直接問う手段は無いため、手元の firmware/Cargo.toml の版を
-  # 「USBで書き込んだ実機の版」の代理として比べる。初回OTA前は同じ版に
-  # なることが多く、その場合は警告が出るのが正常。
-  case "$version_check" in
-    different)
-      pass "配信版(${manifest_version})が手元の版と異なります。更新テストとして意味があります。"
-      ;;
-    same)
-      warn "配信版(${manifest_version})が手元の版と同じです。更新しても変化が無く、テストとして無意味です。版を上げてからOTAしてください。"
-      ;;
-    *)
-      warn "配信版と手元の版を比べられませんでした(manifest version=${manifest_version:-?})。"
-      ;;
-  esac
+  if [[ -f "$dist_version" ]]; then
+    if [[ "$manifest_version" == "$(<"$dist_version")" ]]; then
+      pass "配信版が firmware/dist/firmware.version と一致します。"
+    else
+      fail "配信版が firmware/dist/firmware.version と一致しません。"
+    fi
+  fi
 fi
 
 # ---- 判定 ----

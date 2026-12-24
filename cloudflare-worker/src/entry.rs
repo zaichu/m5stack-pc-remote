@@ -138,9 +138,9 @@ impl PushHub {
             return Response::error("bad request", 400);
         };
         let message = push_message(command, created_at);
+        let sockets = self.state.get_websockets();
         let send = || {
-            self.state
-                .get_websockets()
+            sockets
                 .iter()
                 .filter(|ws| ws.send_with_str(&message).is_ok())
                 .count()
@@ -149,12 +149,20 @@ impl PushHub {
             if let Some(id) = value.get("request_id").and_then(serde_json::Value::as_str) {
                 let storage = self.state.storage();
                 let mut recent = storage.get(ALEXA_DELIVERIES).await?.unwrap_or_default();
-                let (delivered, count) = deliver_alexa_once(&mut recent, id, now_unix(), send);
-                if count > 0 {
-                    storage.put(ALEXA_DELIVERIES, &recent).await?;
-                    storage.set_alarm(ALEXA_DELIVERY_TTL_SECS * 1000).await?;
-                }
-                (delivered, count)
+                deliver_alexa_once(
+                    &mut recent,
+                    id,
+                    now_unix(),
+                    !sockets.is_empty(),
+                    async |ids| {
+                        if ids.contains_key(id) {
+                            storage.set_alarm(ALEXA_DELIVERY_TTL_SECS * 1000).await?;
+                        }
+                        storage.put(ALEXA_DELIVERIES, ids).await
+                    },
+                    send,
+                )
+                .await?
             } else {
                 let count = send();
                 (count > 0, count)
