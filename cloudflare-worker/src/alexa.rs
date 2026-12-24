@@ -1,9 +1,29 @@
 use alexa_command::AlexaCommand;
+use std::collections::BTreeMap;
 
 pub const ALEXA_PATH: &str = "/alexa";
 pub const NOT_CONNECTED_TEXT: &str = "PCリモコンにつながっていません。";
 pub const MAX_ALEXA_BODY_BYTES: usize = 8192;
 pub const ALEXA_TIMESTAMP_SKEW_SECS: i64 = 150;
+// 未来側の許容限界で受けた署名は、過去側の限界まで再送できる。
+pub const ALEXA_DELIVERY_TTL_SECS: i64 = 2 * ALEXA_TIMESTAMP_SKEW_SECS + 1;
+
+pub fn deliver_alexa_once(
+    recent: &mut BTreeMap<String, i64>,
+    request_id: &str,
+    now: i64,
+    send: impl FnOnce() -> usize,
+) -> (bool, usize) {
+    recent.retain(|_, expires_at| *expires_at > now);
+    if recent.contains_key(request_id) {
+        return (true, 0);
+    }
+    let count = send();
+    if count > 0 {
+        recent.insert(request_id.to_owned(), now + ALEXA_DELIVERY_TTL_SECS);
+    }
+    (count > 0, count)
+}
 
 pub fn not_connected_speech() -> AlexaSpeech {
     AlexaSpeech {
@@ -116,6 +136,7 @@ pub enum AlexaParseError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlexaView {
+    pub request_id: String,
     pub request_type: String,
     pub intent_name: Option<String>,
     pub timestamp: String,
@@ -141,6 +162,12 @@ pub fn parse_alexa_request(body: &[u8]) -> Result<AlexaView, AlexaParseError> {
     if request_type.is_empty() {
         return Err(AlexaParseError::UnknownShape);
     }
+    let request_id = value
+        .pointer("/request/requestId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or(AlexaParseError::UnknownShape)?
+        .to_string();
     let timestamp = value
         .pointer("/request/timestamp")
         .and_then(|entry| entry.as_str())
@@ -159,6 +186,7 @@ pub fn parse_alexa_request(body: &[u8]) -> Result<AlexaView, AlexaParseError> {
         .and_then(|entry| entry.as_str())
         .map(str::to_string);
     Ok(AlexaView {
+        request_id,
         request_type,
         intent_name,
         timestamp,

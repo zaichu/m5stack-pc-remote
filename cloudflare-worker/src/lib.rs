@@ -227,11 +227,65 @@ mod tests {
             },
         });
         let view = parse_alexa_request(&serde_json::to_vec(&body).unwrap()).unwrap();
+        assert_eq!(view.request_id, "id");
         assert_eq!(view.request_type, "IntentRequest");
         assert_eq!(view.intent_name, Some("AMAZON.YesIntent".to_string()));
         assert_eq!(view.timestamp, "2026-12-12T00:00:00Z");
         assert_eq!(view.session_pending, Some("shutdown".to_string()));
         assert_eq!(view.application_id, Some("amzn1.ask.skill.123".to_string()));
+    }
+
+    #[test]
+    fn confirmed_operations_keep_distinct_request_ids() {
+        let parse = |id| {
+            let body = serde_json::json!({
+                "session": { "attributes": { "pending": "reboot" } },
+                "request": {
+                    "type": "IntentRequest",
+                    "requestId": id,
+                    "timestamp": "2026-12-12T00:00:00Z",
+                    "intent": { "name": "AMAZON.YesIntent" }
+                }
+            });
+            parse_alexa_request(&serde_json::to_vec(&body).unwrap())
+        };
+        assert_ne!(
+            parse(Some("first")).unwrap(),
+            parse(Some("second")).unwrap()
+        );
+        for id in [None, Some(""), Some(" ")] {
+            assert_eq!(parse(id), Err(AlexaParseError::UnknownShape));
+        }
+    }
+
+    #[test]
+    fn alexa_replay_acknowledges_success_without_sending_again() {
+        let mut recent = std::collections::BTreeMap::new();
+        let mut send = |id, now| deliver_alexa_once(&mut recent, id, now, || 1);
+        assert_eq!(send("first", TIMESTAMP), (true, 1));
+        assert_eq!(send("second", TIMESTAMP), (true, 1));
+        assert_eq!(send("first", TIMESTAMP + 1), (true, 0));
+        let last_valid = TIMESTAMP + 2 * ALEXA_TIMESTAMP_SKEW_SECS;
+        assert_eq!(send("first", last_valid), (true, 0));
+        assert_eq!(send("first", last_valid + 1), (true, 1));
+        assert!(!recent.contains_key("second"));
+    }
+
+    #[test]
+    fn alexa_retries_until_a_socket_accepts_the_message() {
+        let mut recent = std::collections::BTreeMap::new();
+        assert_eq!(
+            deliver_alexa_once(&mut recent, "id", TIMESTAMP, || 0),
+            (false, 0)
+        );
+        assert_eq!(
+            deliver_alexa_once(&mut recent, "id", TIMESTAMP + 1, || 1),
+            (true, 1)
+        );
+        assert_eq!(
+            deliver_alexa_once(&mut recent, "id", TIMESTAMP + 2, || panic!()),
+            (true, 0)
+        );
     }
 
     #[test]
