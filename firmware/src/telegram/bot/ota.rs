@@ -62,8 +62,6 @@ impl Client {
         match crate::ota::fetch_verified_manifest(self.config.as_ref(), &pc_ip_address) {
             Ok(manifest) if confirmed.same_image(&manifest) => {
                 self.execute_ota_update(chat_id, &manifest);
-                // OTA中はこのスレッドで受信できないため、失敗後に滞留分を区別する。
-                self.cursor.after_ota();
             }
             Ok(_) => {
                 println!("ota: firmware changed since confirmation");
@@ -87,7 +85,7 @@ impl Client {
     /// 確認済みのfirmware更新を開始する。成功時はrebootして戻らない。
     ///
     /// 呼び出し時点でlong pollingのHTTPS接続が閉じていること(ヒープ制約、`ota.rs` 冒頭)。
-    fn execute_ota_update(&self, chat_id: i64, manifest: &pc_remote_signing::OtaManifest) {
+    fn execute_ota_update(&mut self, chat_id: i64, manifest: &pc_remote_signing::OtaManifest) {
         let guard = self.power_lock.lock_ota();
         // 進捗表示用のメッセージを1つ立て、以降は editMessageText で書き換える。
         // 新しいメッセージを毎回送るとチャットが進捗で埋まるため。
@@ -104,8 +102,9 @@ impl Client {
 
         let result = self.run_ota_update(chat_id, progress_message_id, manifest);
         drop(guard);
+        self.cursor.after_ota();
         if chat_id != 0 {
-            self.api.send_message(chat_id, &result);
+            self.pending_ota_results.push((chat_id, result));
         }
     }
 

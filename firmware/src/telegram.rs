@@ -26,6 +26,7 @@ pub(crate) mod report;
 pub(crate) use api::Api;
 pub use bot::Client;
 pub use report::{Notifier, start_notifier};
+pub use wake_check::OperationLock;
 
 /// ロック中でも受け付けるコマンド。これ以外は拒否する(default-deny)。
 /// 追加するときは「ロック中の利用者に許してよいか」を必ず考えること。
@@ -192,24 +193,6 @@ pub fn poll_sleep_watch(sleep_watch: &SharedSleepWatch, pc_online: bool) -> bool
     let (next, suppress) = (*guard).poll(pc_online);
     *guard = next;
     suppress
-}
-
-/// 操作ロック。有効な間はWAKE / REBOOT / SHUTDOWN / SLEEPを一切実行しない。
-/// Telegramの `/lock` `/unlock` で切り替え、本体パネル操作にも効く。
-///
-/// 状態はメモリ上だけで保持し、M5Stackを再起動すると解除される。再起動できる
-/// 位置に居るなら本人が近くに居るとみなせるため、永続化はしない。
-#[derive(Clone, Default)]
-pub struct OperationLock(Arc<AtomicBool>);
-
-impl OperationLock {
-    pub fn is_locked(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    fn set(&self, locked: bool) {
-        self.0.store(locked, Ordering::Relaxed);
-    }
 }
 
 /// M5Stackの起動通知の文面。`firmware/Cargo.toml` の `version` が正本で、

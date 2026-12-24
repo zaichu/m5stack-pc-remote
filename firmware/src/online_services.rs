@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use online_state::{OnlineEvent, OnlineState, Services};
+use online_state::Services;
 
 use crate::{Shared, alexa, net, telegram};
 
@@ -17,14 +17,13 @@ impl OnlineServices {
         if !connected {
             return;
         }
-        let (_, actions) = OnlineState::Online(Services {
+        let actions = Services {
             sntp_started: self.sntp.is_some(),
             notifier_started: self.notifier.is_some(),
             telegram_started: self.telegram_started,
             alexa_started: self.alexa_started,
-        })
-        .transition(
-            OnlineEvent::WifiConnected,
+        }
+        .to_start(
             telegram::is_configured(shared.config.as_ref()),
             alexa::is_configured(shared.config.as_ref()),
         );
