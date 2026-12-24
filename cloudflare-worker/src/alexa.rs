@@ -8,21 +8,29 @@ pub const ALEXA_TIMESTAMP_SKEW_SECS: i64 = 150;
 // 未来側の許容限界で受けた署名は、過去側の限界まで再送できる。
 pub const ALEXA_DELIVERY_TTL_SECS: i64 = 2 * ALEXA_TIMESTAMP_SKEW_SECS + 1;
 
-pub fn deliver_alexa_once(
+pub async fn deliver_alexa_once<E>(
     recent: &mut BTreeMap<String, i64>,
     request_id: &str,
     now: i64,
+    connected: bool,
+    mut save: impl AsyncFnMut(&BTreeMap<String, i64>) -> Result<(), E>,
     send: impl FnOnce() -> usize,
-) -> (bool, usize) {
+) -> Result<(bool, usize), E> {
     recent.retain(|_, expires_at| *expires_at > now);
     if recent.contains_key(request_id) {
-        return (true, 0);
+        return Ok((true, 0));
     }
+    if !connected {
+        return Ok((false, 0));
+    }
+    recent.insert(request_id.to_owned(), now + ALEXA_DELIVERY_TTL_SECS);
+    save(recent).await?;
     let count = send();
-    if count > 0 {
-        recent.insert(request_id.to_owned(), now + ALEXA_DELIVERY_TTL_SECS);
+    if count == 0 {
+        recent.remove(request_id);
+        save(recent).await?;
     }
-    (count > 0, count)
+    Ok((count > 0, count))
 }
 
 pub fn not_connected_speech() -> AlexaSpeech {

@@ -258,10 +258,56 @@ mod tests {
         }
     }
 
+    fn run_ready<T>(future: impl Future<Output = T>) -> T {
+        use std::task::{Context, Poll, Waker};
+        match std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(value) => value,
+            Poll::Pending => panic!("unexpected pending operation"),
+        }
+    }
+
+    #[test]
+    fn alexa_does_not_send_if_storage_fails() {
+        let mut recent = std::collections::BTreeMap::new();
+        let result = run_ready(deliver_alexa_once(
+            &mut recent,
+            "id",
+            TIMESTAMP,
+            true,
+            async |_| Err(()),
+            || panic!(),
+        ));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn alexa_skips_storage_when_disconnected() {
+        let mut recent = std::collections::BTreeMap::new();
+        let result = run_ready(deliver_alexa_once(
+            &mut recent,
+            "id",
+            TIMESTAMP,
+            false,
+            async |_| Err(()),
+            || panic!(),
+        ));
+        assert_eq!(result, Ok((false, 0)));
+    }
+
     #[test]
     fn alexa_replay_acknowledges_success_without_sending_again() {
         let mut recent = std::collections::BTreeMap::new();
-        let mut send = |id, now| deliver_alexa_once(&mut recent, id, now, || 1);
+        let mut send = |id, now| {
+            run_ready(deliver_alexa_once(
+                &mut recent,
+                id,
+                now,
+                true,
+                async |_| Ok::<_, ()>(()),
+                || 1,
+            ))
+            .unwrap()
+        };
         assert_eq!(send("first", TIMESTAMP), (true, 1));
         assert_eq!(send("second", TIMESTAMP), (true, 1));
         assert_eq!(send("first", TIMESTAMP + 1), (true, 0));
@@ -274,18 +320,30 @@ mod tests {
     #[test]
     fn alexa_retries_until_a_socket_accepts_the_message() {
         let mut recent = std::collections::BTreeMap::new();
-        assert_eq!(
-            deliver_alexa_once(&mut recent, "id", TIMESTAMP, || 0),
-            (false, 0)
-        );
-        assert_eq!(
-            deliver_alexa_once(&mut recent, "id", TIMESTAMP + 1, || 1),
-            (true, 1)
-        );
-        assert_eq!(
-            deliver_alexa_once(&mut recent, "id", TIMESTAMP + 2, || panic!()),
-            (true, 0)
-        );
+        let mut writes = Vec::new();
+        let mut sends = 0;
+        let mut attempt = |now, count| {
+            run_ready(deliver_alexa_once(
+                &mut recent,
+                "id",
+                now,
+                true,
+                async |ids| {
+                    writes.push(ids.contains_key("id"));
+                    Ok::<_, ()>(())
+                },
+                || {
+                    sends += 1;
+                    count
+                },
+            ))
+            .unwrap()
+        };
+        assert_eq!(attempt(TIMESTAMP, 0), (false, 0));
+        assert_eq!(attempt(TIMESTAMP + 1, 1), (true, 1));
+        assert_eq!(attempt(TIMESTAMP + 2, 1), (true, 0));
+        assert_eq!(sends, 2);
+        assert_eq!(writes, [true, false, true]);
     }
 
     #[test]
