@@ -22,6 +22,14 @@ pub struct UpdateCursor {
 }
 
 impl UpdateCursor {
+    pub const fn poll_timeout(&self, configured: u32) -> u32 {
+        if self.synced && !self.draining_after_ota {
+            configured
+        } else {
+            0
+        }
+    }
+
     pub fn after_ota(&mut self) {
         self.draining_after_ota = true;
     }
@@ -67,16 +75,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_polls_without_waiting_until_the_first_empty_response() {
+        let mut cursor = UpdateCursor::new();
+        for id in [10, 11] {
+            assert_eq!(cursor.poll_timeout(20), 0);
+            assert!(!cursor.advance([id]));
+        }
+        assert_eq!(cursor.poll_timeout(20), 0);
+        assert!(!cursor.advance([]));
+        assert_eq!(cursor.poll_timeout(20), 20);
+        assert!(cursor.advance([12]));
+    }
+
+    #[test]
     fn after_ota_only_power_is_blocked_until_the_backlog_drains() {
         let mut cursor = UpdateCursor::new();
         cursor.advance([]);
         cursor.after_ota();
         for id in [10, 11] {
+            assert_eq!(cursor.poll_timeout(20), 0);
             assert!(cursor.advance([id]));
             assert!(cursor.power_blocked());
             assert_eq!(cursor.offset(), id + 1);
         }
         cursor.advance([]);
+        assert_eq!(cursor.poll_timeout(20), 20);
         assert!(cursor.advance([12]));
         assert!(!cursor.power_blocked());
     }
@@ -130,7 +153,9 @@ mod tests {
     fn empty_first_poll_syncs_immediately() {
         // 滞留が無ければ最初の空応答で同期完了し、次回から処理する。
         let mut cursor = UpdateCursor::new();
+        assert_eq!(cursor.poll_timeout(5), 0);
         assert!(!cursor.advance([]));
+        assert_eq!(cursor.poll_timeout(5), 5);
         assert!(cursor.advance([5]));
         assert_eq!(cursor.offset(), 6);
     }

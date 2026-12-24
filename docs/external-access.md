@@ -119,7 +119,7 @@ m5stack-pc-bridge側に同じbot tokenを置く条件付き許容については
 
 1. M5Stackがm5stack-pc-bridgeの署名付きmanifestを取得・検証し、versionとsizeをTelegramへ提示して確認を求める(検証失敗時は更新へ進まない)。
 2. 許可ユーザーが確定ボタンをタップするか、`/confirm_update <nonce>` を送る。
-3. M5Stackがlong pollingのHTTPS接続を閉じてからOTA(非activeスロットへの書込とboot切替)を実行し、完了後にM5Stackを再起動する。
+3. M5Stackがlong pollingのHTTPS接続を閉じ、manifestを再取得して署名を検証する。確認時の版・サイズ・SHA-256がすべて一致した場合だけOTA(非activeスロットへの書込とboot切替)を実行し、完了後にM5Stackを再起動する。更新日時だけが変わった場合は同じ配信物として扱う。
 
 `/update` は `/lock` 中は拒否されます。新しいfirmwareはpending状態で起動し、起動自己診断(画面初期化とWi-Fi接続の確認)を通過したときだけ自分をvalidとマークします。診断を通らないままM5Stackが再起動すると旧slotへ自動で戻ります。
 
@@ -199,7 +199,7 @@ m5stack-pc-bridge側に同じbot tokenを置く条件付き許容については
 
 - `firmware/src/telegram.rs` が `getUpdates` によるlong pollingを専用スレッドで実行する。タッチUI/STATUS更新のメインループを長時間ブロックしない。
 - `TELEGRAM_BOT_TOKEN` / `TELEGRAM_ALLOWED_USER_ID` が未設定(placeholderまたは空)の場合はタスクを起動せず、画面右上の `TG` ランプは暗色(無効)になる。既存のタッチUI・WOL・STATUSはそのまま動作する。
-- `from.id` が `TELEGRAM_ALLOWED_USER_ID` と一致しないupdateは無視し、返信しない。`update_id` は次回 `offset` として保持し、再処理しない。M5Stackの起動直後の最初の1バッチは、起動前に届いたコマンドを実行しないよう、offset調整のみ行い実行はしない。
+- `from.id` が `TELEGRAM_ALLOWED_USER_ID` と一致しないupdateは無視し、返信しない。処理済みの `update_id` の次を `offset` として保持し、再処理しない。起動直後は `getUpdates` のtimeoutを0秒にし、空応答が返るまで古い命令を実行せずに読み捨てる。空応答を確認してから起動通知を送り、通常のlong pollingに移る。
 - `/status` はPCのオン/オフと電源操作の可否、M5Stackのバッテリー状態とfirmwareバージョンを返す。PCのオン/オフ判定はTCP connect probeを使う。
 - `/wake` はWake-on-LAN送信処理を呼び、成功/失敗を返信する。
  - `/reboot` / `/shutdown` / `/sleep` は即実行せず、6文字の確認nonce(RAM上のみ、`TELEGRAM_CONFIRM_TTL_SECS`（秒、既定 60秒）でTTL)を発行し、確定/キャンセルのインラインキーボード付きで `/confirm_reboot <nonce>` / `/confirm_shutdown <nonce>` / `/confirm_sleep <nonce>` を案内する。

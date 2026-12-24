@@ -35,13 +35,9 @@ impl<T> Confirmation<T> {
     }
 }
 
-pub(super) fn matches_confirmed_version(confirmed: &str, offered: &str) -> bool {
-    confirmed == offered
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Confirmation, matches_confirmed_version};
+    use super::Confirmation;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -102,19 +98,18 @@ mod tests {
     }
 
     #[test]
-    fn ota_rejects_a_replacement_version_after_confirmation() {
+    fn ota_confirmation_returns_the_original_image_details_once() {
         let mut pending = Confirmation::default();
+        let image = ("0.12.0", 42, "a".repeat(64));
         pending.issue(
-            ("update", "0.12.0"),
+            ("update", image.clone()),
             "nonce".into(),
             Instant::now() + Duration::from_secs(60),
         );
-        let (_, version) = pending
+        let (_, confirmed) = pending
             .consume("nonce", |(target, _)| *target == "update")
             .unwrap();
-        assert!(matches_confirmed_version(version, "0.12.0"));
-        assert!(!matches_confirmed_version(version, "0.12.1"));
-        assert!(!matches_confirmed_version(version, "0.12.0-dev"));
+        assert_eq!(confirmed, image);
         assert_eq!(pending.consume("nonce", |_| true), None);
     }
 }

@@ -35,12 +35,7 @@ const OTA_RETRY: &str = "更新中の電源操作は受け付けません。更�
 enum PendingKind {
     Power(PowerAction),
     Config(ConfigChange),
-    /// 確認時に提示した版を保持し、実行直前に取り直したmanifestと突き合わせる。
-    /// 正規に署名された別版への差し替えは署名検証をすり抜けるため(Issue #180)。
-    /// 一致したmanifestは再取得せずそのまま書き込みへ渡す(Issue #189)。
-    FirmwareUpdate {
-        version: String,
-    },
+    FirmwareUpdate(pc_remote_signing::OtaManifest),
 }
 
 impl PendingKind {
@@ -48,7 +43,7 @@ impl PendingKind {
         match self {
             Self::Power(action) => action.label_ja().to_string(),
             Self::Config(change) => change.label_ja().to_string(),
-            Self::FirmwareUpdate { .. } => "firmware更新".to_string(),
+            Self::FirmwareUpdate(_) => "firmware更新".to_string(),
         }
     }
 }
@@ -111,7 +106,7 @@ impl ConfirmationTarget {
         match (self, kind) {
             (Self::Power(a), PendingKind::Power(b)) => a == *b,
             (Self::Config, PendingKind::Config(_))
-            | (Self::FirmwareUpdate, PendingKind::FirmwareUpdate { .. }) => true,
+            | (Self::FirmwareUpdate, PendingKind::FirmwareUpdate(_)) => true,
             _ => false,
         }
     }
@@ -225,6 +220,7 @@ pub struct Client {
     /// `getUpdates` の offset 進行。純粋ロジックは `telegram_cursor` 側にあり、
     /// hostテストで取りこぼしなしを固定する。
     cursor: UpdateCursor,
+    boot_notifier: Option<super::Notifier>,
     pending: Confirmation<PendingKind>,
     /// 設定変更ボタンを押した後、値の入力を待っている項目。
     pending_input: Option<PendingInput>,
@@ -244,9 +240,10 @@ pub struct Client {
     unauthorized_alerts: AlertThrottle,
 }
 impl Client {
-    pub fn new(shared: &Shared) -> Self {
+    pub fn new(shared: &Shared, boot_notifier: Option<super::Notifier>) -> Self {
         Self {
             cursor: UpdateCursor::new(),
+            boot_notifier,
             pending: Confirmation::default(),
             pending_input: None,
             power_lock: Arc::clone(&shared.power_lock),
@@ -842,16 +839,13 @@ impl Client {
         let result = match kind {
             PendingKind::Power(action) => self.run_power_action(action),
             PendingKind::Config(change) => self.apply_config_change(&change),
-            PendingKind::FirmwareUpdate { version } => {
+            PendingKind::FirmwareUpdate(confirmed) => {
                 // OTAはrebootを伴うため、通常の「結果をanswer+送信」とは別経路にする。
                 // 先に開始をanswerして接続を閉じてから `execute_ota_update` へ渡す。
                 // ヒープ制約(long polling接続を開いたままOTAを呼ばない)の詳細は
                 // `ota.rs` の冒頭コメントと `poll_once` 内のコメントを参照。
-                // 実行直前にmanifestを取り直して合意した版との一致を要求し、
-                // 一致したmanifestをそのまま書き込みへ渡す
-                // (`execute_confirmed_ota_update` のコメント参照)。
                 self.api.answer_callback_query(&id, "更新を開始します");
-                self.execute_confirmed_ota_update(chat_id, &version);
+                self.execute_confirmed_ota_update(chat_id, &confirmed);
                 return;
             }
         };
@@ -917,7 +911,12 @@ impl Client {
                 .map(|item| item["update_id"].as_i64().unwrap_or_default()),
         );
         if !dispatch {
-            // 起動直後の滞留分はoffset更新だけ行う。
+            // 通知直後の操作を読み捨てないよう、最初の空応答を待つ。
+            if results.is_empty()
+                && let Some(notifier) = self.boot_notifier.take()
+            {
+                notifier.notify(super::boot_notification_text());
+            }
             return;
         }
         for item in results {
@@ -957,11 +956,9 @@ impl Client {
         // 誰かが別の値で呼んだ設定を引きずってcallback_queryが届かなくなり得るため、
         // 必要な種類を毎回明示する。値はJSON配列をpercent-encodeした固定文字列。
         const ALLOWED_UPDATES: &str = "%5B%22message%22%2C%22callback_query%22%5D";
-        let long_poll_timeout = if self.cursor.power_blocked() {
-            0
-        } else {
-            self.config.telegram_long_poll_timeout_seconds
-        };
+        let long_poll_timeout = self
+            .cursor
+            .poll_timeout(self.config.telegram_long_poll_timeout_seconds);
         let url = format!(
             "{}?timeout={}&offset={}&limit={}&allowed_updates={ALLOWED_UPDATES}",
             self.api.api_url("getUpdates"),

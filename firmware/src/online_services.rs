@@ -51,7 +51,7 @@ impl OnlineServices {
         }
 
         if actions.start_telegram {
-            let client = telegram::Client::new(shared);
+            let client = telegram::Client::new(shared, self.notifier.clone());
             let state_handle = Arc::clone(&shared.telegram_state);
             // long pollingでUIやSTATUS更新を止めないよう、Telegramは専用スレッドで動かす。
             match std::thread::Builder::new()
@@ -61,14 +61,6 @@ impl OnlineServices {
                 Ok(_) => {
                     self.telegram_started = true;
                     println!("telegram: polling task started");
-                    // 起動通知は polling 開始の初回だけ送る。この `if actions.start_telegram`
-                    // ブロックは未起動のときだけ通り、起動後は要求自体が出ないため、
-                    // 再接続で誤発火しない。
-                    // `Notifier::notify` は mpsc 送信だけで即戻り、送信失敗も
-                    // 通知スレッド側でログに留めるため、起動処理を止めない。
-                    if let Some(notifier) = self.notifier.as_ref() {
-                        notifier.notify(telegram::boot_notification_text());
-                    }
                 }
                 Err(e) => println!("telegram: failed to start polling thread: {e}"),
             }
