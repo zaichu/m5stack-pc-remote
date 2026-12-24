@@ -37,15 +37,10 @@ pub fn run(shared: &Shared) {
 }
 
 #[cfg(target_os = "espidf")]
-enum WsEvent {
-    Connected,
-    Message(Vec<u8>),
-    Disconnected,
-}
+mod ws;
 
 #[cfg(target_os = "espidf")]
-static WS_EVENT_TX: std::sync::Mutex<Option<std::sync::mpsc::Sender<WsEvent>>> =
-    std::sync::Mutex::new(None);
+use ws::{WsEvent, destroy_client};
 
 #[cfg(target_os = "espidf")]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -110,7 +105,7 @@ fn connect_and_serve(shared: &Shared) -> Result<(), Box<dyn std::error::Error>> 
                 break Err("alexa ws disconnected".into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !client.is_connected() {
+                if !unsafe { esp_idf_sys::esp_websocket_client_is_connected(client) } {
                     if connected {
                         break Ok(());
                     }
@@ -134,84 +129,30 @@ fn open_client(
     url: &str,
 ) -> Result<
     (
-        esp_idf_svc::ws::client::EspWebSocketClient<'static>,
+        esp_idf_sys::esp_websocket_client_handle_t,
         std::sync::mpsc::Receiver<WsEvent>,
     ),
     Box<dyn std::error::Error>,
 > {
-    use esp_idf_svc::ws::client::{EspWebSocketClient, EspWebSocketClientConfig};
-    use std::sync::mpsc;
+    use esp_idf_sys as sys;
 
-    let ws_config = EspWebSocketClientConfig {
-        crt_bundle_attach: Some(esp_idf_sys::esp_crt_bundle_attach),
+    let uri = std::ffi::CString::new(url)?;
+    let ws_config = sys::esp_websocket_client_config_t {
+        uri: uri.as_ptr(),
+        crt_bundle_attach: Some(sys::esp_crt_bundle_attach),
         disable_auto_reconnect: true,
-        disable_pingpong_discon: false,
-        ping_interval_sec: Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS),
-        pingpong_timeout_sec: Duration::from_secs(10),
-        keep_alive_idle: Some(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS)),
-        keep_alive_interval: Some(Duration::from_secs(alexa_command::WS_KEEPALIVE_SECS)),
+        ping_interval_sec: alexa_command::WS_KEEPALIVE_SECS as usize,
+        pingpong_timeout_sec: 10,
+        keep_alive_enable: true,
+        keep_alive_idle: alexa_command::WS_KEEPALIVE_SECS as i32,
+        keep_alive_interval: alexa_command::WS_KEEPALIVE_SECS as i32,
         buffer_size: 1024,
         task_stack: 4096,
-        network_timeout_ms: Duration::from_secs(5),
-        reconnect_timeout_ms: Duration::from_secs(1),
+        network_timeout_ms: 5000,
+        reconnect_timeout_ms: 1000,
         ..Default::default()
     };
-    let (tx, rx) = mpsc::channel::<WsEvent>();
-    *WS_EVENT_TX
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
-    match EspWebSocketClient::new(url, &ws_config, Duration::from_secs(3), {
-        move |event| {
-            let guard = WS_EVENT_TX
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(tx) = guard.as_ref() else {
-                return;
-            };
-            match event {
-                Ok(event) => match &event.event_type {
-                    esp_idf_svc::ws::client::WebSocketEventType::Connected => {
-                        let _ = tx.send(WsEvent::Connected);
-                    }
-                    esp_idf_svc::ws::client::WebSocketEventType::Text(text) => {
-                        let _ = tx.send(WsEvent::Message(text.as_bytes().to_vec()));
-                    }
-                    esp_idf_svc::ws::client::WebSocketEventType::Disconnected
-                    | esp_idf_svc::ws::client::WebSocketEventType::Closed
-                    | esp_idf_svc::ws::client::WebSocketEventType::Close(_) => {
-                        let _ = tx.send(WsEvent::Disconnected);
-                    }
-                    _ => {}
-                },
-                Err(_) => {
-                    let _ = tx.send(WsEvent::Disconnected);
-                }
-            }
-        }
-    }) {
-        Ok(client) => Ok((client, rx)),
-        Err(e) => {
-            *WS_EVENT_TX
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            Err(e.into())
-        }
-    }
-}
-
-#[cfg(target_os = "espidf")]
-fn destroy_client(client: esp_idf_svc::ws::client::EspWebSocketClient<'static>) {
-    use esp_idf_svc::handle::RawHandle;
-    *WS_EVENT_TX
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    let handle = client.handle();
-    std::mem::forget(client);
-    unsafe {
-        if esp_idf_sys::esp_websocket_client_destroy(handle) != esp_idf_sys::ESP_OK {
-            println!("alexa ws destroy failed");
-        }
-    }
+    ws::start_client(&ws_config)
 }
 
 #[cfg(target_os = "espidf")]
