@@ -11,7 +11,7 @@
 use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::app_config::AppConfig;
 use crate::board::Battery;
@@ -90,83 +90,6 @@ pub fn lock_battery(
     battery
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// PCの起動指示後の待機開始時刻。`None`=待機なし。画面ボタンはUIループ、`/wake` は
-/// pollingスレッドで入るため共有する。leaf扱い(握ったまま送信系を呼ばない)。
-pub type SharedWakeWatch = Arc<Mutex<Option<Instant>>>;
-
-/// `match *lock_wake_watch(..)` の腕の中で取り直すと、ガードが解放されず
-/// 自己デッドロックするため、待機の開始と判定はそれぞれ一度だけロックする。
-fn lock_wake_watch(
-    wake_watch: &Mutex<Option<Instant>>,
-) -> std::sync::MutexGuard<'_, Option<Instant>> {
-    wake_watch
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// 期限判定と待機解除の間に再指示が入ると、新しい待機まで消してしまう。
-pub fn poll_wake_watch(
-    wake_watch: &SharedWakeWatch,
-    pc_online: bool,
-) -> Option<(wake_check::WakeNotice, u64)> {
-    let mut guard = lock_wake_watch(wake_watch);
-    let elapsed_secs = guard.as_ref()?.elapsed().as_secs();
-    let (next, notice) = wake_check::WakeWatch { waiting: true }.poll(pc_online, elapsed_secs);
-    if !next.waiting {
-        *guard = None;
-    }
-    notice.map(|notice| (notice, elapsed_secs))
-}
-
-/// 起動指示後の待機を開始・更新する。WOL送信に成功した呼び出し側だけが呼ぶ。
-///
-/// - すでにPCがオンなら待機しない(残っていた待機があれば終わらせる)。
-/// - オフなら待機を開始する。待機中の再指示は開始時刻を今に置き換える
-///   (=期限を最後の指示から数え直す)。
-pub fn begin_wake_watch(wake_watch: &SharedWakeWatch, pc_online: bool) {
-    // `begin()` の結果は `pc_online` だけで決まり直前の待機有無には依らないため、
-    // 読み取りのためのロックは取らず書き込みの1回だけにする。
-    let (next, _) = wake_check::WakeWatch::idle().begin(pc_online);
-    *lock_wake_watch(wake_watch) = next.waiting.then(Instant::now);
-}
-
-/// スリープ指示後のオフ通知の抑止状態(Issue #217)。スリープを指示した直後、
-/// PCはTCP probeに応答しなくなり「オフ」に見えるため、「PCが停止しました。」が
-/// 誤って飛ぶ。`wake_watch` と同じくUIループとpollingスレッドで共有し、
-/// UIループのSTATUS確認で読む。オフになるのを待ってから(`Armed`)、
-/// オフ確認後はオンに戻るまで(`Suppressing`)抑止する。
-/// leaf扱い(握ったまま送信系を呼ばない)。
-pub type SharedSleepWatch = Arc<Mutex<wake_check::SleepWatch>>;
-
-/// **ガードを呼び出した文の外へ持ち出さないこと。** `wake_watch` と同じ理由
-/// (Issue #182)。呼び出し側は下の2つの公開関数を使う。
-fn lock_sleep_watch(
-    sleep_watch: &Mutex<wake_check::SleepWatch>,
-) -> std::sync::MutexGuard<'_, wake_check::SleepWatch> {
-    sleep_watch
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// スリープ指示を受け付けて抑止を始める。bridgeが受理した呼び出し側だけが呼ぶ。
-pub fn begin_sleep_watch(sleep_watch: &SharedSleepWatch) {
-    let mut guard = lock_sleep_watch(sleep_watch);
-    *guard = (*guard).begin();
-}
-
-/// STATUS確認周期ごとの更新。オフ通知を抑止すべきならtrueを返す。
-/// ガードはこの関数内で一度だけ取り、その中で `poll`→書き戻しまで行う。
-/// 読み取りと書き戻しで二度取ると、UI側が読んだ直後にTelegram側が
-/// `begin_sleep_watch` してもUI側の書き戻しで `begin` が消せる。
-/// オフになるのを待ってから(`Armed`)、オフ確認後はオンに戻るまで
-/// (`Suppressing`)抑止する。オンに戻ったら抑止を終わらせる。
-pub fn poll_sleep_watch(sleep_watch: &SharedSleepWatch, pc_online: bool) -> bool {
-    let mut guard = lock_sleep_watch(sleep_watch);
-    let (next, suppress) = (*guard).poll(pc_online);
-    *guard = next;
-    suppress
 }
 
 /// M5Stackの起動通知の文面。`firmware/Cargo.toml` の `version` が正本で、

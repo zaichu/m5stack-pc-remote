@@ -1,7 +1,9 @@
-use std::sync::{Arc, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use crate::bridge_client::{self, CommandOutcome, PowerAction};
-use crate::{AppConfig, RuntimeSettings, net, telegram};
+use crate::pc_monitor::{PcMonitor, PcNotices};
+use crate::{AppConfig, RuntimeSettings, net};
 
 #[derive(Clone, Copy)]
 pub enum Source {
@@ -21,8 +23,7 @@ pub struct PowerController {
     operation: wake_check::OperationLock,
     config: Arc<AppConfig>,
     settings: Arc<RuntimeSettings>,
-    pub wake_watch: telegram::SharedWakeWatch,
-    pub sleep_watch: telegram::SharedSleepWatch,
+    monitor: Mutex<PcMonitor>,
 }
 
 impl PowerController {
@@ -32,9 +33,17 @@ impl PowerController {
             operation: wake_check::OperationLock::default(),
             config,
             settings,
-            wake_watch: Arc::default(),
-            sleep_watch: Arc::default(),
+            monitor: Mutex::default(),
         }
+    }
+
+    // 期限判定と待機解除の間に再指示を挟まず、通知の送信前に解放する。
+    fn monitor(&self) -> MutexGuard<'_, PcMonitor> {
+        self.monitor.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn observe(&self, online: bool) -> PcNotices {
+        self.monitor().observe(online, Instant::now())
     }
 
     pub fn is_locked(&self) -> bool {
@@ -103,7 +112,7 @@ impl Permitted<'_> {
                 net::check_pc_online(&power.settings.pc_status_addr(), net::STATUS_PROBE_TIMEOUT)
             }
         };
-        telegram::begin_wake_watch(&power.wake_watch, online);
+        power.monitor().record_wake(online, Instant::now());
         true
     }
 
@@ -111,7 +120,7 @@ impl Permitted<'_> {
         let address = self.power.settings.pc_ip_address();
         let outcome = bridge_client::send_command(action, &self.power.config, &address);
         if action == PowerAction::Sleep && matches!(outcome, CommandOutcome::Accepted) {
-            telegram::begin_sleep_watch(&self.power.sleep_watch);
+            self.power.monitor().record_sleep();
         }
         outcome
     }

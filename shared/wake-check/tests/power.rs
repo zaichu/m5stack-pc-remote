@@ -1,12 +1,18 @@
 use std::cell::{Cell, RefCell};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bridge_client::CommandOutcome;
 use power::{Denied, PowerController, Source};
-use wake_check::{PowerAction, SleepWatch, WakeNotice, WakeWatch};
+use wake_check::{PowerAction, WakeNotice};
 
-// 通信と監視の記録先を差し替え、実機と同じ排他・送信経路を通す。
+#[path = "../../notify-stable/src/lib.rs"]
+pub mod notify_stable;
+use notify_stable::{StableNotify, VersionOrder, compare_versions};
+
+// 通信だけを差し替え、実機と同じ排他・送信・監視経路を通す。
+#[path = "../../../firmware/src/pc_monitor.rs"]
+mod pc_monitor;
 #[path = "../../../firmware/src/power.rs"]
 mod power;
 
@@ -80,21 +86,6 @@ mod bridge_client {
     }
 }
 
-mod telegram {
-    use super::{Arc, Mutex, SleepWatch, WakeWatch};
-
-    pub type SharedWakeWatch = Arc<Mutex<WakeWatch>>;
-    pub type SharedSleepWatch = Arc<Mutex<SleepWatch>>;
-
-    pub fn begin_wake_watch(watch: &SharedWakeWatch, online: bool) {
-        *watch.lock().unwrap() = WakeWatch::idle().begin(online).0;
-    }
-
-    pub fn begin_sleep_watch(watch: &SharedSleepWatch) {
-        *watch.lock().unwrap() = SleepWatch::idle().begin();
-    }
-}
-
 fn controller() -> PowerController {
     PowerController::new(Arc::default(), Arc::default())
 }
@@ -127,7 +118,9 @@ fn all_routes_reject_while_locked_or_updating_then_send_once() {
         assert_eq!(reboot(source), Ok(CommandOutcome::Accepted));
         assert_eq!(EVENTS.take(), [Event::Command(PowerAction::Reboot)]);
     }
-    assert_eq!(*power.sleep_watch.lock().unwrap(), SleepWatch::idle());
+    power.observe(true);
+    assert!(!power.observe(false).notify_change);
+    assert!(power.observe(false).notify_change);
 }
 
 #[test]
@@ -165,14 +158,14 @@ fn wake_uses_displayed_status_or_probes_after_sending() {
     ONLINE.set(true);
     assert!(wake(Source::Panel { pc_online: false }));
     assert_eq!(EVENTS.take(), [Event::Wake]);
-    assert_eq!(
-        power.wake_watch.lock().unwrap().poll(false, 180).1,
-        Some(WakeNotice::TimedOut)
-    );
+    assert!(matches!(
+        power.observe(true).wake,
+        Some((WakeNotice::Succeeded, _))
+    ));
     for source in [Source::Telegram { blocked: false }, Source::Alexa] {
         assert!(wake(source));
         assert_eq!(EVENTS.take(), [Event::Wake, Event::Probe]);
-        assert_eq!(*power.wake_watch.lock().unwrap(), WakeWatch::idle());
+        assert_eq!(power.observe(true).wake, None);
     }
     ONLINE.set(false);
     assert!(wake(Source::Alexa));
@@ -180,10 +173,10 @@ fn wake_uses_displayed_status_or_probes_after_sending() {
     WOL_OK.set(false);
     assert!(!wake(Source::Telegram { blocked: false }));
     assert_eq!(EVENTS.take(), [Event::Wake]);
-    assert_eq!(
-        power.wake_watch.lock().unwrap().poll(true, 1).1,
-        Some(WakeNotice::Succeeded)
-    );
+    assert!(matches!(
+        power.observe(true).wake,
+        Some((WakeNotice::Succeeded, _))
+    ));
 }
 
 #[test]
@@ -194,14 +187,19 @@ fn only_accepted_sleep_suppresses_off_until_resume() {
         CommandOutcome::Accepted,
     ] {
         let power = controller();
+        power.observe(true);
         RESPONSE.set(result);
         let outcome = power.execute(Source::Telegram { blocked: false }, |permit| {
             permit.command(PowerAction::Sleep)
         });
         assert_eq!(outcome, Ok(result));
         assert_eq!(EVENTS.take(), [Event::Command(PowerAction::Sleep)]);
-        let (watch, suppressed) = power.sleep_watch.lock().unwrap().poll(false);
-        assert_eq!(suppressed, result == CommandOutcome::Accepted);
-        assert_eq!(watch.poll(true), (SleepWatch::idle(), false));
+        assert!(!power.observe(false).notify_change);
+        assert_eq!(
+            power.observe(false).notify_change,
+            result != CommandOutcome::Accepted
+        );
+        assert!(!power.observe(true).notify_change);
+        assert!(power.observe(true).notify_change);
     }
 }

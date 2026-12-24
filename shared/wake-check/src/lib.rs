@@ -62,10 +62,7 @@ impl WakeWatch {
     }
 }
 
-/// スリープ指示後のオフ通知の抑止状態(Issue #217)。
-/// `WakeWatch` と同じ発想の純粋ロジックで、時刻は持たず呼び出し側が
-/// `SharedSleepWatch`(`Arc<Mutex<SleepWatch>>`)として持つ。poll回数で
-/// 上限を数える(STATUS周期ベースで、時刻型を持たない方針に合わせる)。
+/// スリープ指示後のオフ通知の抑止状態。STATUSの観測回数で上限を数える。
 ///
 /// スリープを指示した直後、PCはTCP probeに応答しなくなり「オフ」に見える。
 /// そのままでは `pc_state_notification_ja(false)`(「PCが停止しました。」)が
