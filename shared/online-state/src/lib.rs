@@ -143,6 +143,23 @@ pub fn callback_allowed_while_locked(data: &str) -> bool {
     matches!(data, STATUS_CB_UNLOCK | STATUS_CB_REFRESH)
 }
 
+/// 編集済みならtrue、同じ内容が既に表示されていればfalse。
+pub fn telegram_edit_result(status: u16, body: &[u8]) -> Result<bool, &'static str> {
+    let response: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "invalid edit response")?;
+    match (status, response["ok"].as_bool()) {
+        (200..=299, Some(true)) => Ok(true),
+        (400, Some(false))
+            if response["description"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("Bad Request: message is not modified")) =>
+        {
+            Ok(false)
+        }
+        _ => Err("telegram edit failed"),
+    }
+}
+
 const REFRESH_ROW: &[StatusButton] = &[StatusButton {
     label: "↻ 最新の状態に更新",
     data: STATUS_CB_REFRESH,
@@ -289,6 +306,25 @@ mod status_text_tests {
         PcControlStatus, PcStatusSnapshot, STATUS_CB_REBOOT, STATUS_CB_REFRESH, STATUS_CB_SHUTDOWN,
         STATUS_CB_UNLOCK, STATUS_CB_WAKE, status_buttons, status_message_html,
     };
+
+    #[test]
+    fn edit_distinguishes_unchanged_content_from_other_errors() {
+        use super::telegram_edit_result;
+        let unchanged =
+            br#"{"ok":false,"description":"Bad Request: message is not modified: same content"}"#;
+        assert_eq!(telegram_edit_result(200, br#"{"ok":true}"#), Ok(true));
+        assert_eq!(telegram_edit_result(400, unchanged), Ok(false));
+        assert!(telegram_edit_result(503, unchanged).is_err());
+        assert!(
+            telegram_edit_result(
+                400,
+                br#"{"ok":false,"description":"Bad Request: message to edit not found"}"#
+            )
+            .is_err()
+        );
+        assert!(telegram_edit_result(200, br#"{"ok":false}"#).is_err());
+        assert!(telegram_edit_result(400, b"").is_err());
+    }
 
     fn status(pc_online: bool, bridge_online: bool, locked: bool) -> PcControlStatus {
         PcStatusSnapshot {

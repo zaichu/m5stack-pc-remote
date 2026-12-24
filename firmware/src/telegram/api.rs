@@ -3,13 +3,33 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use embedded_svc::http::Method;
-use embedded_svc::http::client::Client as HttpClient;
+use embedded_svc::http::client::{Client as HttpClient, Response};
 use esp_idf_svc::http::client::{Configuration as HttpConfiguration, EspHttpConnection};
 use serde_json::{Value, json};
 
 use crate::app_config::AppConfig;
 
 use super::{HttpsLock, RESPONSE_BUFFER, lock_https};
+
+const OTA_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn read_body(
+    mut response: Response<&mut EspHttpConnection>,
+    limit: usize,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let read = response.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(body);
+        }
+        if body.len() + read > limit {
+            return Err("telegram response too large".into());
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+}
 
 /// Bot APIへのHTTP呼び出し。pollingスレッドと通知スレッドの両方から使う。
 /// 両スレッドは同じ `HttpsLock` を共有し、TLS接続を直列化する(Issue #127)。
@@ -46,7 +66,7 @@ impl Api {
     }
 
     /// Bot APIへJSONをPOSTする。URLとbodyはtokenや本文を含み得るためログへ出さない。
-    pub(crate) fn post_json(&self, method: &str, body: &Value) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn post_json(&self, method: &str, body: &Value) -> Result<bool, Box<dyn Error>> {
         // Issue #127: 保持中はHTTP送受信だけを行い、他のロックは取らない(leaf扱い)。
         let _https_guard = lock_https(&self.https);
 
@@ -62,7 +82,7 @@ impl Api {
         client: &mut HttpClient<EspHttpConnection>,
         method: &str,
         body: &Value,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<bool, Box<dyn Error>> {
         use esp_idf_svc::io::Write;
 
         let started = Instant::now();
@@ -82,11 +102,16 @@ impl Api {
             "telegram: {method} took {}ms",
             started.elapsed().as_millis()
         );
+        if method == "editMessageText" {
+            let body = read_body(response, RESPONSE_BUFFER)?;
+            return online_state::telegram_edit_result(status, &body)
+                .map_err(|e| format!("{e}: {status}").into());
+        }
         if !(200..300).contains(&status) {
             // 呼び出し側が再送要否を判断できるよう、失敗はエラーとして返す。
             return Err(format!("telegram {method} failed: {status}").into());
         }
-        Ok(())
+        Ok(true)
     }
 
     /// `sendMessage` を送り、作られたメッセージの `message_id` を返す。
@@ -105,7 +130,7 @@ impl Api {
         let body = json!({ "chat_id": chat_id, "text": text });
         let payload = serde_json::to_string(&body).ok()?;
         let url = self.api_url("sendMessage");
-        let mut client = self.http_client().ok()?;
+        let mut client = Self::http_client_with_timeout(OTA_PROGRESS_TIMEOUT).ok()?;
         let content_length = payload.len().to_string();
         let headers = [
             ("Content-Type", "application/json"),
@@ -114,7 +139,7 @@ impl Api {
         let mut request = client.request(Method::Post, &url, &headers).ok()?;
         request.write_all(payload.as_bytes()).ok()?;
         request.flush().ok()?;
-        let mut response = request.submit().ok()?;
+        let response = request.submit().ok()?;
         let status = response.status();
         // 本文・chat_idは出さない。method名とミリ秒だけ(Issue #163 c0)。
         println!(
@@ -126,15 +151,7 @@ impl Api {
             return None;
         }
 
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 256];
-        loop {
-            let read = response.read(&mut chunk).ok()?;
-            if read == 0 || buf.len() + read > MAX_BYTES {
-                break;
-            }
-            buf.extend_from_slice(&chunk[..read]);
-        }
+        let buf = read_body(response, MAX_BYTES).ok()?;
         let parsed: Value = serde_json::from_slice(&buf).ok()?;
         parsed["result"]["message_id"].as_i64()
     }
@@ -145,11 +162,16 @@ impl Api {
     /// これを理由にOTAを中止しない。Telegramは同一内容への編集を400にするため、
     /// 呼び出し側は内容が変わったときだけ呼ぶ。
     pub(crate) fn edit_message_text(&self, chat_id: i64, message_id: i64, text: &str) -> bool {
-        match self.post_json(
-            "editMessageText",
-            &json!({ "chat_id": chat_id, "message_id": message_id, "text": text }),
-        ) {
-            Ok(()) => true,
+        let _https_guard = lock_https(&self.https);
+        let result = Self::http_client_with_timeout(OTA_PROGRESS_TIMEOUT).and_then(|mut client| {
+            self.post_via(
+                &mut client,
+                "editMessageText",
+                &json!({ "chat_id": chat_id, "message_id": message_id, "text": text }),
+            )
+        });
+        match result {
+            Ok(_) => true,
             Err(e) => {
                 println!("telegram: editMessageText failed: {e}");
                 false
@@ -164,7 +186,7 @@ impl Api {
     /// エラーはmethod名とHTTPステータスのみ。
     pub(crate) fn send_message(&self, chat_id: i64, text: &str) -> bool {
         match self.post_json("sendMessage", &json!({ "chat_id": chat_id, "text": text })) {
-            Ok(()) => true,
+            Ok(_) => true,
             Err(e) => {
                 println!("telegram: sendMessage failed: {e}");
                 false
@@ -203,10 +225,14 @@ impl Api {
         }
     }
 
-    /// 「更新」ボタンの書き換え。内容が同じとき Telegram は 400 を返すので、
-    /// 失敗しても呼び出し側は続ける。
-    pub(crate) fn edit_status(&self, chat_id: i64, message_id: i64, text: &str, rows: &Value) {
-        if let Err(e) = self.post_json(
+    pub(crate) fn edit_status(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        text: &str,
+        rows: &Value,
+    ) -> Result<bool, Box<dyn Error>> {
+        self.post_json(
             "editMessageText",
             &json!({
                 "chat_id": chat_id,
@@ -215,9 +241,7 @@ impl Api {
                 "parse_mode": "HTML",
                 "reply_markup": { "inline_keyboard": rows }
             }),
-        ) {
-            println!("telegram: editMessageText(status) failed: {e}");
-        }
+        )
     }
 
     pub(crate) fn send_message_with_confirm_buttons(

@@ -432,6 +432,16 @@ pub fn ota_progress_percent(received: u64, total: u64) -> u8 {
 /// ダウンロードが止まる)。
 pub const OTA_PROGRESS_STEP_PERCENT: u8 = 5;
 
+pub fn notify_ota_progress(
+    last: &mut Option<String>,
+    text: String,
+    edit: impl FnOnce(&str) -> bool,
+) {
+    if last.as_ref().is_some_and(|previous| *previous != text) {
+        *last = edit(&text).then_some(text);
+    }
+}
+
 /// Telegramへ出す進捗テキスト。`editMessageText` で書き換え続ける前提で、
 /// Telegramは同一内容への編集を400にするため内容が変わるときだけ送ること。
 pub fn ota_progress_text(version: &str, received: u64, total: u64) -> String {
@@ -700,6 +710,19 @@ mod ota_progress_tests {
     use super::{
         OTA_PROGRESS_STEP_PERCENT, ota_applying_text, ota_progress_percent, ota_progress_text,
     };
+
+    #[test]
+    fn progress_skips_duplicates_and_stops_after_first_failure() {
+        let mut last = Some(String::new());
+        let mut attempts = Vec::new();
+        for step in [5, 5, 10, 15, 100] {
+            super::notify_ota_progress(&mut last, step.to_string(), |_| {
+                attempts.push(step);
+                step != 10
+            });
+        }
+        assert_eq!(attempts, [5, 10]);
+    }
 
     #[test]
     fn percent_handles_boundaries_without_panicking() {
