@@ -1,9 +1,10 @@
 use crate::{
-    ALEXA_PATH, DO_BINDING, DO_NAME, MAX_ALEXA_BODY_BYTES, PUSH_PATH, WsUpgrade, alexa_cert_url_ok,
-    alexa_request_fresh, alexa_response_json, decide_push_reply, decide_ws_upgrade,
-    decode_alexa_signature, is_bearer_authorized, is_skill_allowed, is_ws_auth_valid,
-    leaf_cert_rsa_public_key, parse_alexa_request, parse_leaf_pem, parse_put_body, parse_ws_query,
-    plan_alexa, push_message, verify_alexa_signature, ws_authenticated, ws_auto_response,
+    ALEXA_DELIVERY_TTL_SECS, ALEXA_PATH, DO_BINDING, DO_NAME, MAX_ALEXA_BODY_BYTES, PUSH_PATH,
+    WsUpgrade, alexa_cert_url_ok, alexa_request_fresh, alexa_response_json, decide_push_reply,
+    decide_ws_upgrade, decode_alexa_signature, deliver_alexa_once, is_bearer_authorized,
+    is_skill_allowed, is_ws_auth_valid, leaf_cert_rsa_public_key, parse_alexa_request,
+    parse_leaf_pem, parse_put_body, parse_ws_query, plan_alexa, push_message,
+    verify_alexa_signature, ws_authenticated, ws_auto_response,
 };
 use alexa_command::{AlexaCommand, PUT_PATH, WS_PATH};
 use std::future::{Future, ready};
@@ -16,6 +17,7 @@ use worker::{
 const SKILL_SECRET_BINDING: &str = "ALEXA_WORKER_SECRET";
 const BRIDGE_SECRET_BINDING: &str = "BRIDGE_SHARED_SECRET";
 const SKILL_ID_BINDING: &str = "ALEXA_SKILL_ID";
+const ALEXA_DELIVERIES: &str = "alexa:deliveries";
 
 #[durable_object]
 pub struct PushHub {
@@ -39,6 +41,15 @@ impl DurableObject for PushHub {
             (Method::Post, PUSH_PATH) => self.handle_push(&mut req).await,
             _ => Response::error("not found", 404),
         }
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        let storage = self.state.storage();
+        // 古いアラームの再試行で、新しい配送の記録を消さない。
+        if storage.get_alarm().await?.is_none() {
+            storage.delete(ALEXA_DELIVERIES).await?;
+        }
+        Response::empty()
     }
 
     fn websocket_message(
@@ -127,13 +138,28 @@ impl PushHub {
             return Response::error("bad request", 400);
         };
         let message = push_message(command, created_at);
-        let mut count = 0;
-        for ws in self.state.get_websockets() {
-            if ws.send_with_str(&message).is_ok() {
-                count += 1;
-            }
-        }
-        Response::from_json(&serde_json::json!({ "delivered": count > 0, "count": count }))
+        let send = || {
+            self.state
+                .get_websockets()
+                .iter()
+                .filter(|ws| ws.send_with_str(&message).is_ok())
+                .count()
+        };
+        let (delivered, count) =
+            if let Some(id) = value.get("request_id").and_then(serde_json::Value::as_str) {
+                let storage = self.state.storage();
+                let mut recent = storage.get(ALEXA_DELIVERIES).await?.unwrap_or_default();
+                let (delivered, count) = deliver_alexa_once(&mut recent, id, now_unix(), send);
+                if count > 0 {
+                    storage.put(ALEXA_DELIVERIES, &recent).await?;
+                    storage.set_alarm(ALEXA_DELIVERY_TTL_SECS * 1000).await?;
+                }
+                (delivered, count)
+            } else {
+                let count = send();
+                (count > 0, count)
+            };
+        Response::from_json(&serde_json::json!({ "delivered": delivered, "count": count }))
     }
 }
 
@@ -142,12 +168,20 @@ struct PushResult {
     delivered: bool,
 }
 
-async fn forward_to_push(env: &Env, command: AlexaCommand, created_at: i64) -> Result<bool> {
+async fn forward_to_push(
+    env: &Env,
+    command: AlexaCommand,
+    created_at: i64,
+    request_id: Option<&str>,
+) -> Result<bool> {
     let stub = env
         .durable_object(DO_BINDING)?
         .id_from_name(DO_NAME)?
         .get_stub()?;
-    let body = push_message(command, created_at);
+    let body = serde_json::json!({
+        "command": command, "created_at": created_at, "request_id": request_id,
+    })
+    .to_string();
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_body(Some(JsValue::from_str(&body)));
@@ -199,7 +233,7 @@ async fn handle_put(mut req: Request, env: &Env) -> Result<Response> {
         return Response::error("bad request", 400);
     };
     let now = now_unix();
-    let _ = forward_to_push(env, command, now).await;
+    let _ = forward_to_push(env, command, now, None).await;
     Response::from_json(&serde_json::json!({ "ok": true }))
 }
 
@@ -253,7 +287,9 @@ async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
     );
     let delivered = match planned {
         None => false,
-        Some(command) => forward_to_push(env, command, now).await.unwrap_or(false),
+        Some(command) => forward_to_push(env, command, now, Some(&view.request_id))
+            .await
+            .unwrap_or(false),
     };
     let speech = decide_push_reply(planned, delivered, speech);
     let json: serde_json::Value =
