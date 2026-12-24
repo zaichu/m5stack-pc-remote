@@ -244,7 +244,6 @@ impl<'d> App<'d> {
     ) -> Result<(), Box<dyn Error>> {
         // Wi-Fi切断時は一定間隔で再接続を試す。
         if self.wifi_check_at.elapsed() >= WIFI_RECONNECT_INTERVAL {
-            self.wifi_check_at = Instant::now();
             if let Some(w) = wifi.as_mut() {
                 if !w.is_up() {
                     println!("Wi-Fi down; reconnecting");
@@ -268,6 +267,8 @@ impl<'d> App<'d> {
                     Err(e) => println!("Wi-Fi connect retry failed: {e}"),
                 }
             }
+            // 接続待ちだけで再試行間隔を使い切る場合がある。
+            self.wifi_check_at = Instant::now();
 
             let now_connected = wifi.as_ref().is_some_and(net::Wifi::is_up);
             if now_connected != self.status.wifi_connected {
@@ -862,6 +863,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    app.wifi_check_at = Instant::now();
     app.status.wifi_connected = wifi.as_ref().is_some_and(net::Wifi::is_up);
     app.status_targets = if app.status.wifi_connected {
         net::resolve_status_addr_once(&app.status_target_text)

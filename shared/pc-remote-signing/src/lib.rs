@@ -138,6 +138,13 @@ pub struct OtaManifest {
     pub signature: String,
 }
 
+impl OtaManifest {
+    /// 再配布で日時と署名が変わっても、確認済みの版とバイナリが同じなら許可する。
+    pub fn same_image(&self, other: &Self) -> bool {
+        self.version == other.version && verify_ota_image(self, other.size, &other.sha256).is_ok()
+    }
+}
+
 /// manifestのparse・検証・突き合わせの失敗。
 /// エラー文言にmanifest本文やsecretを含めない(本文は署名検証前の未検証データ)。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -530,6 +537,33 @@ mod ota_tests {
             "signature": signature,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn confirmed_image_rejects_a_different_size_at_the_same_version() {
+        let confirmed = parse_manifest_json(&valid_json()).unwrap();
+        let mut offered = confirmed.clone();
+        offered.size += 1;
+        assert!(!confirmed.same_image(&offered));
+    }
+
+    #[test]
+    fn confirmed_image_rejects_a_different_hash_at_the_same_version_and_size() {
+        let confirmed = parse_manifest_json(&valid_json()).unwrap();
+        let mut offered = confirmed.clone();
+        offered.sha256 = super::body_sha256_hex(b"new-firmware-image!");
+        assert!(!confirmed.same_image(&offered));
+    }
+
+    #[test]
+    fn confirmed_image_ignores_republication_time_but_requires_the_same_version() {
+        let confirmed = parse_manifest_json(&valid_json()).unwrap();
+        let mut offered = confirmed.clone();
+        offered.created_at = "2026-09-05T00:00:00Z".into();
+        offered.signature = sign_manifest(SECRET, VERSION, SIZE, &sha_hex(), &offered.created_at);
+        assert!(confirmed.same_image(&offered));
+        offered.version.push_str("-dev");
+        assert!(!confirmed.same_image(&offered));
     }
 
     #[test]
