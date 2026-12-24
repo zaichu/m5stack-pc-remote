@@ -187,7 +187,7 @@ impl<'d> App<'d> {
         touch: &mut Touch<'_, '_>,
     ) -> Result<(), Box<dyn Error>> {
         // 起動自己診断の材料。display初期化と描画がここまで `?` で通ったことが
-        // 「画面が動いた」の証拠になる。失敗していたらmain自体がErrで終わり、
+        // 「画面が動いた」の証拠になる。失敗していたら再起動するため、
         // 下のvalidマークへは届かない(壊れたfirmwareはvalidにならない)。
         let display_ok = true;
         let mut touch_was_down = false;
@@ -723,10 +723,19 @@ impl<'d> App<'d> {
     }
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> ! {
     esp_idf_sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
 
+    if let Err(e) = run() {
+        println!("fatal error, restarting: {e}");
+    }
+    // 自己診断前なら、再初期化を繰り返さずブートローダーに旧版への復帰を任せる。
+    std::thread::sleep(Duration::from_secs(5));
+    esp_idf_svc::hal::reset::restart()
+}
+
+fn run() -> Result<(), Box<dyn Error>> {
     println!("m5remote-rust boot (pure Rust stack)");
 
     let peripherals = Peripherals::take()?;
