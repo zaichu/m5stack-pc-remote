@@ -15,12 +15,12 @@ use crate::Shared;
 use crate::app_config::AppConfig;
 use crate::bridge_client::{self, CommandOutcome, PowerAction, PowerActionLabel};
 use crate::net;
+use crate::power::{Denied, PowerController, Source};
 use crate::settings::RuntimeSettings;
 
 use super::{
-    ALLOWED_WHILE_LOCKED, Api, BACKOFF_MAX, BACKOFF_MIN, FIRMWARE_VERSION, OperationLock,
-    PowerLock, SharedBattery, SharedSleepWatch, SharedWakeWatch, State, allowed_chat_id,
-    begin_sleep_watch, ensure_root_ca, lock_battery, lock_https, lock_state, perform_wake,
+    ALLOWED_WHILE_LOCKED, Api, BACKOFF_MAX, BACKOFF_MIN, FIRMWARE_VERSION, SharedBattery, State,
+    allowed_chat_id, ensure_root_ca, lock_battery, lock_https, lock_state,
 };
 
 mod confirmation;
@@ -28,6 +28,7 @@ mod ota;
 
 use self::confirmation::Confirmation;
 
+const LOCKED_REPLY: &str = "操作はロック中です。/unlock で解除してから実行してください。";
 const OTA_RETRY: &str = "更新中の電源操作は受け付けません。更新後にもう一度操作してください。";
 
 /// 確認待ちの操作。電源操作(REBOOT/SHUTDOWN)と設定変更(/set_*)とfirmware更新
@@ -225,18 +226,12 @@ pub struct Client {
     pending: Confirmation<PendingKind>,
     /// 設定変更ボタンを押した後、値の入力を待っている項目。
     pending_input: Option<PendingInput>,
-    power_lock: PowerLock,
-    operation_lock: OperationLock,
+    power: Arc<PowerController>,
     config: Arc<AppConfig>,
     settings: Arc<RuntimeSettings>,
     api: Api,
     /// UIループが更新する最新のバッテリー状態(`/status` で読むだけ)。
     battery: SharedBattery,
-    /// 起動指示後の待機開始時刻(UIループと共有。`/wake` で書き、UIループで読む)。
-    wake_watch: SharedWakeWatch,
-    /// スリープ指示後のオフ通知の抑止状態(UIループと共有。`/sleep` 受理で書き、
-    /// UIループのSTATUS確認で読む。オフになるのを待ってから、オンに戻るまで抑止する)。
-    sleep_watch: SharedSleepWatch,
     /// 未許可アクセスの検知数と、直近でアラートを送った時刻。
     unauthorized_alerts: AlertThrottle,
 }
@@ -248,8 +243,7 @@ impl Client {
             pending_ota_results: Vec::new(),
             pending: Confirmation::default(),
             pending_input: None,
-            power_lock: Arc::clone(&shared.power_lock),
-            operation_lock: shared.operation_lock.clone(),
+            power: Arc::clone(&shared.power),
             api: Api {
                 config: Arc::clone(&shared.config),
                 https: shared.https_lock.clone(),
@@ -257,8 +251,6 @@ impl Client {
             config: Arc::clone(&shared.config),
             settings: Arc::clone(&shared.settings),
             battery: shared.battery.clone(),
-            wake_watch: shared.wake_watch.clone(),
-            sleep_watch: shared.sleep_watch.clone(),
             // 抑制ポリシー(閾値・間隔)はbridgeと共有する。
             unauthorized_alerts: AlertThrottle::default(),
         }
@@ -305,7 +297,7 @@ impl Client {
             }
             None => "不明".to_string(),
         };
-        let locked = self.operation_lock.is_locked();
+        let locked = self.power.is_locked();
         // ロック中・PCがオフなら結果を使わないので、bridgeへの800msの待ちを作らない。
         let bridge_online = !locked
             && online
@@ -345,7 +337,7 @@ impl Client {
     /// 送信されてしまい、値の入力手段としては使えない。代わりにこのメニューを
     /// 入口にして、ボタン→値の入力→確認、の流れで完結させる。
     fn send_settings_menu(&self, chat_id: i64) {
-        let locked = self.operation_lock.is_locked();
+        let locked = self.power.is_locked();
         let (pc_ip_address, wol_port, brightness_percent) = self.settings.snapshot();
         let mut text = format!(
             "現在の設定\n\
@@ -426,7 +418,7 @@ impl Client {
     /// 操作ロックを切り替える。ロック時は保留中の確認と入力待ちも捨てる
     /// (ロック直前に発行したものを解除後に使い回せてしまうのを防ぐ)。
     fn set_operation_lock(&mut self, locked: bool) {
-        self.operation_lock.set(&self.power_lock, locked);
+        self.power.set_locked(locked);
         if locked {
             self.pending.clear();
             self.pending_input = None;
@@ -435,22 +427,14 @@ impl Client {
 
     /// `/wake` と `/status` の起動ボタンの共通処理。
     fn do_wake(&mut self, chat_id: i64) {
-        let Some(guard) = self.lock_power() else {
-            self.api.send_message(chat_id, OTA_RETRY);
-            return;
+        let source = Source::Telegram {
+            blocked: self.cursor.power_blocked(),
         };
-        let wol_ok = perform_wake(
-            &self.config.pc_mac_address,
-            &self.settings,
-            guard,
-            &self.wake_watch,
-        );
-        // 文言の正本は `wake_check::wake_request_text` /
-        // `wake_check::wake_request_failed_text`(用語集に従いWOLを使わない)。
-        let reply = if wol_ok {
-            wake_check::wake_request_text()
-        } else {
-            wake_check::wake_request_failed_text()
+        let reply = match self.power.execute(source, |permit| permit.wake()) {
+            Ok(true) => wake_check::wake_request_text(),
+            Ok(false) => wake_check::wake_request_failed_text(),
+            Err(Denied::Ota) => OTA_RETRY,
+            Err(Denied::Locked) => LOCKED_REPLY,
         };
         self.api.send_message(chat_id, reply);
     }
@@ -530,33 +514,16 @@ impl Client {
         self.pending.consume(supplied, |kind| target.matches(kind))
     }
 
-    fn lock_power(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
-        if self.cursor.power_blocked() {
-            return None;
-        }
-        self.power_lock.lock_power()
-    }
-
     fn run_power_action(&self, action: PowerAction) -> String {
-        let Some(_guard) = self.lock_power() else {
-            return OTA_RETRY.to_string();
+        let source = Source::Telegram {
+            blocked: self.cursor.power_blocked(),
         };
-        let pc_ip_address = self.settings.pc_ip_address();
-        match bridge_client::send_command(action, self.config.as_ref(), &pc_ip_address) {
-            CommandOutcome::Accepted => {
-                // スリープ受理後はPCがTCP probeに応答しなくなり「オフ」に見える。
-                // UIループのSTATUS確認で「PCが停止しました。」が誤って飛ばないよう、
-                // 抑止を始める(オフになるのを待ってから、オンに戻るまで。
-                // `poll_sleep_watch` 参照。bridgeの200は受理の意味で実行成功ではない)。
-                // 本体パネルのWAKE指示(`begin_wake_watch`)と同じく、
-                // 電源操作ロックを握ったまま短時間だけ共有状態を更新する。
-                if action == PowerAction::Sleep {
-                    begin_sleep_watch(&self.sleep_watch);
-                }
-                bridge_client::accepted_text(action)
-            }
-            CommandOutcome::Rejected(code) => bridge_client::rejected_text(action, code),
-            CommandOutcome::Failed(e) => {
+        match self.power.execute(source, |permit| permit.command(action)) {
+            Err(Denied::Ota) => OTA_RETRY.to_string(),
+            Err(Denied::Locked) => LOCKED_REPLY.to_string(),
+            Ok(CommandOutcome::Accepted) => bridge_client::accepted_text(action),
+            Ok(CommandOutcome::Rejected(code)) => bridge_client::rejected_text(action, code),
+            Ok(CommandOutcome::Failed(e)) => {
                 println!("bridge command failed: {e}");
                 bridge_client::failed_text(action)
             }
@@ -607,11 +574,8 @@ impl Client {
     fn dispatch_command(&mut self, chat_id: i64, command: &str, args: &str) {
         // default-deny: 通すものだけを列挙する。禁止側を列挙すると、コマンド追加時に
         // 書き忘れたものがロック中に実行できてしまう(失敗の向きが危険側になる)。
-        if self.operation_lock.is_locked() && !ALLOWED_WHILE_LOCKED.contains(&command) {
-            self.api.send_message(
-                chat_id,
-                "操作はロック中です。/unlock で解除してから実行してください。",
-            );
+        if self.power.is_locked() && !ALLOWED_WHILE_LOCKED.contains(&command) {
+            self.api.send_message(chat_id, LOCKED_REPLY);
             return;
         }
 
@@ -764,7 +728,7 @@ impl Client {
         };
         println!("telegram: callback {}", parsed.log_label());
 
-        if self.operation_lock.is_locked() && !online_state::callback_allowed_while_locked(data) {
+        if self.power.is_locked() && !online_state::callback_allowed_while_locked(data) {
             self.api.answer_callback_query(&id, "操作はロック中です");
             return;
         }
@@ -882,11 +846,8 @@ impl Client {
         // 設定変更ボタンの直後に届いた非コマンドのテキストは、値の入力として扱う。
         if !text.starts_with('/') {
             if let Some(kind) = self.take_pending_input() {
-                if self.operation_lock.is_locked() {
-                    self.api.send_message(
-                        chat_id,
-                        "操作はロック中です。/unlock で解除してから実行してください。",
-                    );
+                if self.power.is_locked() {
+                    self.api.send_message(chat_id, LOCKED_REPLY);
                     return;
                 }
                 self.handle_setting_input(chat_id, kind, text);

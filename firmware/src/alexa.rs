@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::Shared;
 use crate::app_config::AppConfig;
 use crate::bridge_client::{self, CommandOutcome, PowerAction};
-use crate::telegram::perform_wake;
+use crate::power::{Denied, Permitted, Source};
 
 pub fn is_configured(config: &AppConfig) -> bool {
     !config.alexa_worker_url.trim().is_empty()
@@ -231,32 +231,25 @@ fn handle_message(shared: &Shared, last: &mut Option<alexa_command::PendingComma
 
 #[cfg(target_os = "espidf")]
 fn execute(shared: &Shared, pending: alexa_command::PendingCommand) {
-    let Some(guard) = shared.power_lock.lock_power() else {
-        println!("alexa: OTA in progress, retry later");
-        return;
-    };
-    if shared.operation_lock.is_locked() {
-        println!("alexa: locked, skipping");
-        return;
-    }
-    match pending.command {
-        alexa_command::AlexaCommand::Wake => {
-            perform_wake(
-                &shared.config.pc_mac_address,
-                &shared.settings,
-                guard,
-                &shared.wake_watch,
-            );
-        }
-        alexa_command::AlexaCommand::Shutdown => run_bridge(shared, PowerAction::Shutdown, guard),
-        alexa_command::AlexaCommand::Reboot => run_bridge(shared, PowerAction::Reboot, guard),
+    let result = shared
+        .power
+        .execute(Source::Alexa, |permit| match pending.command {
+            alexa_command::AlexaCommand::Wake => {
+                permit.wake();
+            }
+            alexa_command::AlexaCommand::Shutdown => run_bridge(permit, PowerAction::Shutdown),
+            alexa_command::AlexaCommand::Reboot => run_bridge(permit, PowerAction::Reboot),
+        });
+    match result {
+        Err(Denied::Ota) => println!("alexa: OTA in progress, retry later"),
+        Err(Denied::Locked) => println!("alexa: locked, skipping"),
+        Ok(()) => {}
     }
 }
 
 #[cfg(target_os = "espidf")]
-fn run_bridge(shared: &Shared, action: PowerAction, _guard: std::sync::MutexGuard<'_, ()>) {
-    let pc_ip_address = shared.settings.pc_ip_address();
-    match bridge_client::send_command(action, &shared.config, &pc_ip_address) {
+fn run_bridge(permit: Permitted<'_>, action: PowerAction) {
+    match permit.command(action) {
         CommandOutcome::Accepted => {
             println!("alexa bridge accepted: {}", action.slug());
         }

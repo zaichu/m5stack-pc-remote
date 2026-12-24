@@ -86,7 +86,7 @@ impl Client {
     ///
     /// 呼び出し時点でlong pollingのHTTPS接続が閉じていること(ヒープ制約、`ota.rs` 冒頭)。
     fn execute_ota_update(&mut self, chat_id: i64, manifest: &pc_remote_signing::OtaManifest) {
-        let guard = self.power_lock.lock_ota();
+        let guard = self.power.lock_ota();
         // 進捗表示用のメッセージを1つ立て、以降は editMessageText で書き換える。
         // 新しいメッセージを毎回送るとチャットが進捗で埋まるため。
         //
