@@ -39,21 +39,19 @@ description: Use when multiple AI coding agents may work on m5stack-pc-remote at
 
 **同時に他のエージェントが動いている可能性がある間は、共有の主working directory(このリポジトリを最初にcloneした場所)で `git switch` / `git checkout <branch>` / `git stash` を実行しない。** これらはworking directory全体に影響し、別エージェントが同じ場所で作業していると、branch切り替えのタイミングで相手の未commit変更を巻き込んだり、意図せず消したりする。
 
-代わりに、タスクごとに専用の `git worktree` を作る(`pr-workflow` skillの「1タスク1ブランチ+1worktree」方針と同じ)。
+タスクごとにリポジトリの親の `.worktrees/` に専用の worktree を用意する。主チェックアウトのルートで実行する例を示す。
 
 ```bash
 git fetch -q origin
-git worktree add /tmp/<repo>-<topic> -b <branch-name> origin/main
-cd /tmp/<repo>-<topic>
+git worktree add -b <branch-name> ../.worktrees/<repo>-<topic> origin/main
 ```
 
 この専用ディレクトリの中でだけ `git add` / `git commit` / `git push` / `cargo build` 等を行う。共有チェックアウト側では読み取り専用の操作(`git log`、`git status`、`gh issue/pr list`)だけにとどめる。
 
-作業が終わったらcleanup する。
+マージ後は主チェックアウトのルートから削除する。
 
 ```bash
-cd <repo root>
-git worktree remove /tmp/<repo>-<topic>
+git worktree remove ../.worktrees/<repo>-<topic>
 ```
 
 ## 共有チェックアウトで自分が作っていない変更を見つけたら
@@ -77,10 +75,10 @@ git show <commit>:<path>   # 中身を確認してから復旧する
 
 ## PR/Issueのひもづけ
 
-PRを対象Issueへ確実にひもづける仕組みは `scripts/check-pr-issue-link.sh`(`make git-pre-push` 経由)が正本(Issue #96)。ブランチ名に `{type}/{issue-number}-{slug}` の形でIssue番号を含め、PR本文またはコミットに `Fixes #N` / `Refs #N` を書く。詳細は `.claude/skills/pr-workflow/SKILL.md` を参照。
+PR本文には完了なら `Closes #N`、部分対応なら `Refs #N` を書く。ブランチ名と検査の詳細は `.claude/skills/pr-workflow/SKILL.md` を参照。
 
 このスキルからは以下だけ補足する。
 
 - 対応するIssueが無いPR(ユーザーからの直接依頼など)は、その旨と理由をPR本文に明記する。`no-issue` labelがリポジトリに用意されている。
 - 自分が出していないPRをmergeしたり、他エージェントの作業branchを書き換えたりしない。
-- 複数PRが同じファイルを触っていて、片方が先にmergeされた場合、後発PRのrebase対応は後発PR側の責任にする。特別な調整ルールは設けず、通常のgit conflict解消として扱う。
+- main と衝突したら、後発PRの担当が `git fetch origin` の後、作業ブランチで `git merge origin/main` して衝突を解消し、通常の push を行う。rebase と force push はしない。

@@ -43,6 +43,6 @@ m5stack-pc-bridgeはLAN内限定です。外部公開が必要な場合でも、
 
 - `firmware/`: M5Stack実機で動くRust firmware
 - `m5stack-pc-bridge/`: Windows上で常駐するRust Windows Service
-- `docs/`: 設計、フェーズ、セキュリティ
+- `docs/`: 設計、セキュリティ
 - `docs/agent-roles.md`: 誰がどの役割(実装/設計/統合)を持つかの唯一の正本
-- `.claude/skills/`: エージェント運用手順の正本(役割の割り当ては持たない)
+- `.claude/skills/`: プロジェクト固有の運用手順。Issue管理は `agent-config/skills/issue-task-lifecycle/SKILL.md` の共通配布版を参照
