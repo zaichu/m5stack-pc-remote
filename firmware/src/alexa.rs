@@ -163,24 +163,26 @@ fn handle_message(shared: &Shared, last: &mut Option<alexa_command::PendingComma
     let Some(pending) = alexa_command::parse_push_message(bytes) else {
         return;
     };
-    if !alexa_command::should_execute(*last, pending) {
+    let now = bridge_client::unix_now().ok().map(u64::cast_signed);
+    if !alexa_command::should_execute(*last, pending, now) {
         return;
     }
     *last = Some(pending);
-    execute(shared, pending);
-}
-
-#[cfg(target_os = "espidf")]
-fn execute(shared: &Shared, pending: alexa_command::PendingCommand) {
-    let result = shared
-        .power
-        .execute(Source::Alexa, |permit| match pending.command {
+    let result = shared.power.execute(Source::Alexa, |permit| {
+        // 他の操作の完了待ちで期限を超えることがある。
+        if !bridge_client::unix_now()
+            .is_ok_and(|now| alexa_command::command_is_fresh(pending.created_at, now.cast_signed()))
+        {
+            return;
+        }
+        match pending.command {
             alexa_command::AlexaCommand::Wake => {
                 permit.wake();
             }
             alexa_command::AlexaCommand::Shutdown => run_bridge(permit, PowerAction::Shutdown),
             alexa_command::AlexaCommand::Reboot => run_bridge(permit, PowerAction::Reboot),
-        });
+        }
+    });
     match result {
         Err(Denied::Ota) => println!("alexa: OTA in progress, retry later"),
         Err(Denied::Locked) => println!("alexa: locked, skipping"),

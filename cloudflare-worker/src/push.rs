@@ -63,8 +63,10 @@ pub fn is_ws_auth_valid(
     verify_ws_signature(secret, timestamp, nonce, signature_hex)
 }
 
-pub fn push_message(command: AlexaCommand, created_at: i64) -> String {
-    serde_json::json!({ "command": command.as_str(), "created_at": created_at }).to_string()
+pub fn push_message(command: AlexaCommand, created_at: i64, now: i64) -> Option<String> {
+    alexa_command::command_is_fresh(created_at, now).then(|| {
+        serde_json::json!({ "command": command.as_str(), "created_at": created_at }).to_string()
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

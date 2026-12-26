@@ -18,6 +18,10 @@ pub struct PcNotices {
 }
 
 impl PcMonitor {
+    pub fn reset_baseline(&mut self) {
+        self.stable = StableNotify::default();
+    }
+
     pub fn record_wake(&mut self, online: bool, now: Instant) {
         let (_, started) = WakeWatch::idle().begin(online);
         self.wake_started = started.then_some(now);

@@ -46,6 +46,10 @@ impl PowerController {
         self.monitor().observe(online, Instant::now())
     }
 
+    pub fn network_lost(&self) {
+        self.monitor().reset_baseline();
+    }
+
     pub fn is_locked(&self) -> bool {
         self.operation.is_locked()
     }

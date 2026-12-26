@@ -14,7 +14,7 @@ pub fn check_pc_online(addr_text: &str, timeout: Duration) -> bool {
     // UIループからは呼ばないこと(関数の説明を参照。Issue #130-3)。
     // `to_socket_addrs()` は制限前にNVSへ書かれたホスト名が残っている場合の互換。
     if let Ok(addr) = addr_text.parse::<SocketAddr>() {
-        return probe(addr, timeout);
+        return probe(addr, timeout) == Some(true);
     }
 
     let Ok(addrs) = addr_text.to_socket_addrs() else {
@@ -22,7 +22,7 @@ pub fn check_pc_online(addr_text: &str, timeout: Duration) -> bool {
     };
     // A/AAAA両方を持つホスト名では先頭1件だけだと取りこぼして誤判定するため順に試す。
     for addr in addrs {
-        if probe(addr, timeout) {
+        if probe(addr, timeout) == Some(true) {
             return true;
         }
     }
@@ -43,14 +43,23 @@ pub fn resolve_status_addr_once(addr_text: &str) -> Vec<SocketAddr> {
 /// 解決済みの確認先への疎通確認。DNSを引かないためUIループから呼べる。
 /// 複数アドレスは順に試し、いずれかが成功すればオンにする(従来の
 /// `check_pc_online` と同じフォールバック)。
-pub fn check_pc_online_cached(addrs: &[SocketAddr], timeout: Duration) -> bool {
-    addrs.iter().any(|addr| probe(*addr, timeout))
+pub fn check_pc_online_cached(addrs: &[SocketAddr], timeout: Duration) -> Option<bool> {
+    let mut result = None;
+    for &addr in addrs {
+        match probe(addr, timeout) {
+            Some(true) => return Some(true),
+            Some(false) => result = Some(false),
+            None => {}
+        }
+    }
+    result
 }
 
 /// `ConnectionRefused` は「相手は居るがそのportで待っていない」ためオンとみなす。
-fn probe(addr: SocketAddr, timeout: Duration) -> bool {
-    match TcpStream::connect_timeout(&addr, timeout) {
-        Ok(_) => true,
-        Err(e) => e.kind() == io::ErrorKind::ConnectionRefused,
+fn probe(addr: SocketAddr, timeout: Duration) -> Option<bool> {
+    match TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.kind()) {
+        Ok(_) | Err(io::ErrorKind::ConnectionRefused) => Some(true),
+        Err(io::ErrorKind::TimedOut | io::ErrorKind::HostUnreachable) => Some(false),
+        Err(_) => None,
     }
 }

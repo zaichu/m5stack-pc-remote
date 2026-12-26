@@ -137,13 +137,14 @@ M5Stack の WebSocket 受け取り(#315)はこの仕様に従います。
   `Authorization: Bearer <ALEXA_WORKER_SECRET>` が必須です。
   本文は `{"command":"wake" | "shutdown" | "reboot"}` のみです。
   成功は `{"ok":true}` を返します。
-  Durable Object へ best-effort で送り、つながっている M5Stack にすぐ届きます。
+  Durable Object を経由して接続中の M5Stack に送信を試みます。応答は受領を保証しません。
   つながっていないときは届かず、命令は残しません。
 - `POST /alexa`: スキルのエンドポイントです。Alexa からの呼び出しだけを受けます。
   `Signature` と `SignatureCertChainUrl` の検証(下記)を必ず通します。
   検証に失敗したら理由を出さず `bad request` (400) を返します。
   命令の確定時だけ Durable Object の `POST /push` 経由で
   つながっている M5Stack へ送ります。保存はしません。
+  送信に成功すると「指示を送信しました」と答えます。本体での受領や PC の動作は確認できません。
   M5Stack がつながっていないときは `PCリモコンにつながっていません` と答え、
   命令は残しません。確認の流れ(シャットダウン・再起動の「はい」)は今のままです。
 - `GET /ws`: M5Stack の WebSocket 接続先です。
@@ -176,6 +177,14 @@ M5Stack の WebSocket 受け取り(#315)はこの仕様に従います。
   同時動作を確かめてから使います。つなぎ直しの間隔は Rust 側の倍々で決めます。
   切断の後片付けは破棄関数で直接行い、正常終了後の破棄でも異常終了しません。
   届いた `{"command","created_at"}` は `(command, created_at)` が前回と同じなら二重実行しません。
+
+起動・シャットダウン・再起動の期限はすべて作成から30秒です。
+`created_at` は命令が確定した Alexa リクエストの署名済み `request.timestamp` を
+Unix 秒にした値です。シャットダウン・再起動では「はい」の時刻を使います。
+手動の `/command` では Worker の受付時刻を使います。
+Worker は送信時、本体は受信時と実行直前に、未来の命令と30秒を超えた命令を破棄します。
+本体で時刻同期を確認できない間も、期限を判断できないため全操作を破棄します。
+遅れて届いた起動指示で、停止したばかりの PC が再び起動するのを防ぐためです。
 
 Alexa 呼び出しの検証(Worker 内の `verify_alexa_signature` 等が正本):
 

@@ -78,12 +78,12 @@ pub fn alexa_cert_url_ok(url: &str) -> bool {
     true
 }
 
-pub fn alexa_request_fresh(timestamp_rfc3339: &str, now_unix: i64) -> bool {
+pub fn alexa_request_time(timestamp_rfc3339: &str, now_unix: i64) -> Option<i64> {
     use time::format_description::well_known::Rfc3339;
-    let Ok(moment) = time::OffsetDateTime::parse(timestamp_rfc3339, &Rfc3339) else {
-        return false;
-    };
-    now_unix.abs_diff(moment.unix_timestamp()) <= ALEXA_TIMESTAMP_SKEW_SECS.unsigned_abs()
+    let timestamp = time::OffsetDateTime::parse(timestamp_rfc3339, &Rfc3339)
+        .ok()?
+        .unix_timestamp();
+    (now_unix.abs_diff(timestamp) <= ALEXA_TIMESTAMP_SKEW_SECS.unsigned_abs()).then_some(timestamp)
 }
 
 pub fn decode_alexa_signature(value: &str) -> Option<Vec<u8>> {
@@ -270,7 +270,7 @@ pub fn plan_alexa(
     match intent_name {
         Some("WakeIntent") => (
             Some(AlexaCommand::Wake),
-            end_session("パソコンを起動します。"),
+            end_session("パソコンの起動指示を送信しました。"),
         ),
         Some("ShutdownIntent") => (
             None,
@@ -291,11 +291,11 @@ pub fn plan_alexa(
         Some("AMAZON.YesIntent") => match pending {
             Some("shutdown") => (
                 Some(AlexaCommand::Shutdown),
-                end_session("パソコンをシャットダウンします。"),
+                end_session("パソコンのシャットダウン指示を送信しました。"),
             ),
             Some("reboot") => (
                 Some(AlexaCommand::Reboot),
-                end_session("パソコンを再起動します。"),
+                end_session("パソコンの再起動指示を送信しました。"),
             ),
             _ => (None, end_session("何も予約されていません。")),
         },

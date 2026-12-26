@@ -90,6 +90,36 @@ fn controller() -> PowerController {
     PowerController::new(Arc::default(), Arc::default())
 }
 
+#[test]
+fn wifi_loss_and_reconnect_do_not_report_stop_or_start() {
+    let power = controller();
+    let mut changes = Vec::new();
+    for status in [Some(true), None, None, Some(true), Some(true)] {
+        match status {
+            Some(online) if power.observe(online).notify_change => changes.push(online),
+            Some(_) => {}
+            None => power.network_lost(),
+        }
+    }
+    assert!(changes.is_empty(), "{changes:?}");
+}
+
+#[test]
+fn first_sample_after_reconnect_is_the_new_baseline() {
+    let power = controller();
+    power.observe(true);
+    assert!(!power.observe(false).notify_change);
+    power.network_lost();
+    for online in [false, false] {
+        assert!(!power.observe(online).notify_change);
+    }
+    for online in [true, false] {
+        assert!(!power.observe(online).notify_change);
+        assert!(power.observe(online).notify_change);
+        assert!(!power.observe(online).notify_change);
+    }
+}
+
 fn sources() -> [Source; 3] {
     [
         Source::Panel { pc_online: false },
