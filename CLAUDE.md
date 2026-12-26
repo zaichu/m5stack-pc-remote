@@ -20,17 +20,7 @@ Claude Code がこのリポジトリで作業する際のルールです。詳�
 
 ## 品質ゲート
 
-正本は `.claude/skills/verify/SKILL.md` と `Makefile` です。
-
-通常は以下を実行します。
-
-```bash
-make check
-```
-
-`bash -n scripts/*.sh` は `make check` に含まれます。gitleaks / shellcheck / mingw-w64 がない環境では該当検査を警告してスキップしますが、CI（`CI=1`）ではエラーになります。ローカルで通ったものが CI で初めて落ちるのを避けるためです。
-
-esp Rust toolchain やローカル `firmware/config.toml` がない環境では `make firmware-build` は警告だけ出してスキップします。実機作業前には esp toolchain を入れた環境で `cargo +esp build --release --target xtensa-esp32-espidf` を必ず実行してください。
+通常は `make check` を実行します。検査項目は `Makefile` を正本とし、スキップ条件と実機作業前の確認は `.claude/skills/verify/SKILL.md` を参照してください。
 
 ## 秘密情報
 

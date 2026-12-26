@@ -5,29 +5,12 @@ description: Run m5stack-pc-remote quality gates before reporting completion, pr
 
 # Verify
 
-このスキルが検証コマンドの正本です。`Makefile` の `check` ターゲットが実体です。
-
 ## フル品質ゲート
 
-```bash
-make check
-```
+`make check` を実行します。検査項目の正本は `Makefile` の `check` ターゲットです。
 
-`bash -n scripts/*.sh` は `make check` に含まれるようになったため、個別に実行する必要はありません。
-
-`make check` は以下を実行します（`Makefile` が正本）。
-
-- `git diff --check`
-- `bash scripts/check-staged-secret-paths.sh`
-- `bash scripts/scan-secrets.sh` — gitleaks があれば git履歴を含めて走査し、無ければ既知パターンの fallback（CI では gitleaks 必須）
-- `python3 scripts/config_keys.py check` — firmware設定キー対応を `firmware/config_keys.toml` から導出し、`firmware/README.md` のNVS対応表と突合する
-- `bash scripts/check-agent-roles.sh` — エージェントの役割割り当てが `docs/agent-roles.md` の外へ複製されていないか検査する
-- `cargo fmt --manifest-path m5stack-pc-bridge/Cargo.toml --check`
-- `cargo clippy --manifest-path m5stack-pc-bridge/Cargo.toml --all-targets -- -D warnings`
-- `cargo test --manifest-path m5stack-pc-bridge/Cargo.toml`（`shared/pc-remote-signing`、`shared/config-validation`、`shared/battery` は `make test` で明示的に実行）
-- `cargo build --manifest-path m5stack-pc-bridge/Cargo.toml --release --target x86_64-pc-windows-gnu`（`cfg(windows)` のため通常の test/clippy には含まれず、mingw 有無で skip）
-- `cargo +esp build --release --target xtensa-esp32-espidf`（esp toolchain / `firmware/config.toml` が無い環境では警告して skip）
-- `bash -n scripts/*.sh` と `shellcheck scripts/*.sh`（shellcheck が無い環境では警告して skip）
+- ローカルでは gitleaks がなければ既知パターンで検査し、shellcheck、pytest、Windows 用 Rust ターゲット（`x86_64-pc-windows-gnu`）や mingw-w64 がなければ警告して該当する検査をスキップします。検査漏れを防ぐため、CI ではいずれも必須です。
+- `make firmware-build` は cargo、esp toolchain、ldproxy、`firmware/config.toml` のいずれかがなければ CI でも警告してビルドをスキップします。実機作業前には環境を整え、`firmware/` で `cargo +esp build --release --target xtensa-esp32-espidf` を必ず実行してください。
 
 ## secret パターン検査
 

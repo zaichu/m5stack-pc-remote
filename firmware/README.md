@@ -342,32 +342,10 @@ Phase 1相当(Wi-Fi / WOL / STATUS / タッチUI)に加え、既存C++実装の�
   自己断線し得る値は対象外で、これらはUSB経由のNVS provisioningのまま(#42設計)。
   `/lock`中はREBOOT/SHUTDOWNと同様に変更系コマンドを拒否する。
 
-## 現在のスコープと実機確認結果
-
-初期検証条件は達成済み。現在は実運用検証中:
-
-- [x] ESP32 / M5Stack Core2へRust firmwareをbuild/flashできる
-- [x] Wi-Fi接続できる
-- [x] STATUS相当の疎通確認ができる(TCP connectプローブ)
-- [x] Core2画面にONLINE/OFFLINEとWi-Fi状態を表示できる
-- [x] Wake-on-LAN Magic Packetを送信できる(実機のタッチ操作から送信を確認)
-- [x] タッチ操作でWAKEできる(実機タップで `touch: x=194 y=194 in_wake_button=true` →
-      `WAKE tapped` → `WOL sent` を確認)
-- [x] 秘密情報をGitへ入れない構成を維持できる(`config.toml`はGit管理外。Rustソースへ
-      secretを直接書かない)
-- [x] `make check` にRust firmwareのbuild確認を追加(`make firmware-build`。
-      espツールチェーン/ldproxy/`config.toml` が無い環境では警告してスキップ)
-
-2026-09-01時点の実機確認: AXP192初期化、ディスプレイ初期化、タッチコントローラー
-初期化(FT6236U、firmware_id=16/panel_id=17をM5GFXの報告値と一致確認)、Wi-Fi接続、
-STATUS疎通(PCのオン検出)まで動作を確認済み。タッチはFT6x36のレポートレジスタを
-5秒ごとにダンプし、未タッチ時に `td_status=0` を正しく読めることまで確認した。
-
 タッチ座標系については、`ft6x36` の `Orientation::Portrait`(ドライバのデフォルト)が
 恒等変換であり、Core2のタッチパネルは既にディスプレイと同じ座標系(x 0..319、
 y 0..279。y 240..279 は画面下の物理ボタン帯)で報告するため、変換不要と確認した。
-WAKEボタンの当たり判定は `y >= 180` で、画面上の緑ボタンと画面下の物理ボタン帯の
-どちらのタップでも成立する。
+WAKEボタンは `x=10〜104`、`y=180〜227` の矩形内だけで反応し、画面下の物理ボタン帯は対象外。
 
 Wi-Fiは15秒ごとにリンク状態を確認し、切断されていれば再接続する(C++版
 `connectWifi()` の再試行間隔と同じ方針)。

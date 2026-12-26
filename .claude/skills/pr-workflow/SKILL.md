@@ -10,19 +10,16 @@ description: Use when preparing, reviewing, merging, or cleaning up an m5stack-p
 - mainへ直接pushしない。
 - 作業branchは短命にする。
 - unrelated changesを混ぜない。
-- ブランチ名は `{type}/{issue-number}-{slug}` とし、Issue 番号を必ず含める（例: `refactor/91-bridge-config-validation`）。`scripts/check-pr-issue-link.sh` が検証する。
+- 新規ブランチ名は `{type}/{issue-number}-{slug}` とし、Issue 番号を必ず含める（例: `refactor/91-bridge-config-validation`）。
+- 既存 PR のブランチ名に番号がない場合は、改名すると PR が閉じるため、名前は変えず本文に Issue 番号を書く（`scripts/check-pr-issue-link.sh` 参照）。
 - PR本文は日本語で、概要、変更内容、検証、残リスクを書く。
-- 他のエージェントが同時に動いている可能性がある間は、共有の主working directoryで
-  `git switch` / `git checkout <branch>` / `git stash` を使わず、タスクごとに
-  `git worktree add /tmp/<repo>-<topic> -b <branch> origin/main` で専用ディレクトリを
-  作って作業する。理由と手順は `.claude/skills/parallel-agent-coordination/SKILL.md` を参照。
+- リポジトリの親の `.worktrees/` にタスク専用の worktree を用意する。共有チェックアウトでの禁止操作と手順は `.claude/skills/parallel-agent-coordination/SKILL.md` を参照。
 
 ## Issue Close Keywords
 
-- `Fixes #N` は、そのPRのmergeだけでIssueの受入条件がすべて満たされる場合だけ使う。
-- 実機確認、Windowsサービス登録、外部操作のライブ確認が残る場合は `Refs #N` を使う。
-- PR本文またはコミットメッセージに `Fixes #N` / `Refs #N` が含まれることを `scripts/check-pr-issue-link.sh` が検証する。`make git-pre-push`（=`make check` + link check）の pre-push hook で実行される。`make check` 単体や CI（`.github/workflows/ci.yml` は `make check` のみ実行）には含まれない。`--no-verify` で pre-push を回避した push は検出されない残リスクがある。
-- CI へ入れていない理由: CI の checkout は detached HEAD のためブランチ名から Issue 番号を取れず、CI に `gh` が無いため PR 本文照合が静かに skip されて誤検出する。CI で回すなら detached HEAD 対応と `gh`（認証付き）の導入が先に必要。
+- PR本文の先頭に、mergeだけで受入条件をすべて満たす場合は `Closes #N`、実機確認やWindowsサービス登録、外部操作のライブ確認などが残る場合は `Refs #N` を書く。
+- `make git-pre-push` は `make check` に加え、`scripts/check-pr-issue-link.sh` でコミットまたはPR本文のIssue参照を検査する。単独の `make check`、CI、`--no-verify` でのpushではこの検査は走らない。
+- CI では detached HEAD からブランチ名を取得できず、認証済みの `gh` がなければ PR 本文も照合できないため、誤検出を避けている。
 
 ## Issue の明示的マーキング（競合防止）
 
