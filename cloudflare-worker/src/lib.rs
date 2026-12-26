@@ -116,18 +116,16 @@ mod tests {
         let now = time::OffsetDateTime::parse(base, &Rfc3339)
             .unwrap()
             .unix_timestamp();
-        assert!(alexa_request_fresh(base, now));
-        assert!(alexa_request_fresh(base, now + ALEXA_TIMESTAMP_SKEW_SECS));
-        assert!(!alexa_request_fresh(
-            base,
-            now + ALEXA_TIMESTAMP_SKEW_SECS + 1
-        ));
-        assert!(!alexa_request_fresh(
-            base,
-            now - ALEXA_TIMESTAMP_SKEW_SECS - 1
-        ));
-        assert!(alexa_request_fresh("2026-12-12T09:00:00+09:00", now));
-        assert!(!alexa_request_fresh("not a timestamp", now));
+        assert_eq!(alexa_request_time(base, now), Some(now));
+        for skew in [ALEXA_TIMESTAMP_SKEW_SECS, -ALEXA_TIMESTAMP_SKEW_SECS] {
+            assert_eq!(alexa_request_time(base, now + skew), Some(now));
+            assert_eq!(alexa_request_time(base, now + skew + skew.signum()), None);
+        }
+        assert_eq!(
+            alexa_request_time("2026-12-12T09:00:00+09:00", now),
+            Some(now)
+        );
+        assert_eq!(alexa_request_time("not a timestamp", now), None);
     }
 
     #[test]
@@ -138,7 +136,6 @@ mod tests {
 
         let (store, speech) = plan_alexa("IntentRequest", Some("WakeIntent"), None);
         assert_eq!(store, Some(AlexaCommand::Wake));
-        assert_eq!(speech.text, "パソコンを起動します。");
         assert!(speech.end_session);
         assert_eq!(speech.pending, None);
 
@@ -575,9 +572,16 @@ mod tests {
     }
 
     #[test]
+    fn delayed_request_does_not_get_a_fresh_timestamp_when_forwarded() {
+        let now = TIMESTAMP + 31;
+        let created_at = alexa_request_time("2023-11-14T22:13:20Z", now).unwrap();
+        assert_eq!(push_message(AlexaCommand::Shutdown, created_at, now), None);
+    }
+
+    #[test]
     fn push_message_round_trips_through_push_parser() {
         for command in AlexaCommand::ALL {
-            let raw = push_message(command, TIMESTAMP);
+            let raw = push_message(command, TIMESTAMP, TIMESTAMP + 30).unwrap();
             let pending = alexa_command::parse_push_message(raw.as_bytes())
                 .expect("push message keeps push shape");
             assert_eq!(pending.command, command);
@@ -609,6 +613,19 @@ mod tests {
         assert!(speech.end_session);
         assert_eq!(speech.pending, None);
         assert_eq!(speech.reprompt, None);
+    }
+
+    #[test]
+    fn send_without_device_ack_only_reports_dispatch() {
+        for (intent, pending) in [
+            ("WakeIntent", None),
+            ("AMAZON.YesIntent", Some("shutdown")),
+            ("AMAZON.YesIntent", Some("reboot")),
+        ] {
+            let (planned, speech) = plan_alexa("IntentRequest", Some(intent), pending);
+            let reply = decide_push_reply(planned, true, speech);
+            assert!(reply.text.contains("送信"), "{}", reply.text);
+        }
     }
 
     #[test]

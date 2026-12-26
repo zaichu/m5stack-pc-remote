@@ -78,8 +78,16 @@ pub fn parse_push_message(body: &[u8]) -> Option<PendingCommand> {
     })
 }
 
-pub fn should_execute(last: Option<PendingCommand>, next: PendingCommand) -> bool {
-    Some(next) != last
+pub const fn command_is_fresh(created_at: i64, now: i64) -> bool {
+    created_at <= now && now.abs_diff(created_at) <= 30
+}
+
+pub fn should_execute(
+    last: Option<PendingCommand>,
+    next: PendingCommand,
+    now: Option<i64>,
+) -> bool {
+    Some(next) != last && now.is_some_and(|now| command_is_fresh(next.created_at, now))
 }
 
 pub const fn next_reconnect_delay_secs(current_secs: u64) -> u64 {
@@ -210,26 +218,66 @@ mod tests {
     }
 
     #[test]
+    fn command_expires_after_thirty_seconds() {
+        for command in AlexaCommand::ALL {
+            for age in [0, 30, 31] {
+                let pending = PendingCommand {
+                    command,
+                    created_at: NOW - age,
+                };
+                assert_eq!(
+                    should_execute(None, pending, Some(NOW)),
+                    age <= 30,
+                    "{command:?} {age}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_command_runs_without_a_clock_or_with_an_invalid_timestamp() {
+        for command in AlexaCommand::ALL {
+            let pending = PendingCommand {
+                command,
+                created_at: NOW,
+            };
+            assert!(!should_execute(None, pending, None));
+            for created_at in [NOW + 1, i64::MIN, i64::MAX] {
+                assert!(!should_execute(
+                    None,
+                    PendingCommand {
+                        command,
+                        created_at
+                    },
+                    Some(NOW)
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn should_execute_skips_same_command_and_created_at() {
         let pending = PendingCommand {
             command: AlexaCommand::Wake,
             created_at: NOW,
         };
-        assert!(should_execute(None, pending));
-        assert!(!should_execute(Some(pending), pending));
+        assert!(should_execute(None, pending, Some(NOW)));
+        assert!(!should_execute(Some(pending), pending, Some(NOW)));
         assert!(should_execute(
             Some(PendingCommand {
                 command: AlexaCommand::Shutdown,
                 created_at: NOW
             }),
-            pending
+            pending,
+            Some(NOW)
         ));
         assert!(should_execute(
             Some(PendingCommand {
                 command: AlexaCommand::Wake,
                 created_at: NOW + 1
             }),
-            pending
+            pending,
+            Some(NOW)
         ));
     }
 

@@ -196,7 +196,7 @@ impl<'d> App<'d> {
             self.poll_wifi(wifi, nvs_partition, online_services)?;
             self.sync_telegram_indicator()?;
             self.poll_battery(i2c_bus, axp, online_services.notifier.as_ref())?;
-            self.poll_pc_status(online_services.notifier.as_ref(), display_ok)?;
+            self.poll_pc_status(wifi.as_ref(), online_services.notifier.as_ref(), display_ok)?;
             self.sync_lock_indicator()?;
             self.apply_brightness_change(axp);
 
@@ -231,6 +231,8 @@ impl<'d> App<'d> {
         if self.wifi_check_at.elapsed() >= WIFI_RECONNECT_INTERVAL {
             if let Some(w) = wifi.as_mut() {
                 if !w.is_up() {
+                    // 同じ周期内に再接続できると表示用の接続フラグは変わらない。
+                    self.shared.power.network_lost();
                     println!("Wi-Fi down; reconnecting");
                     match w.reconnect() {
                         Ok(()) => println!("Wi-Fi reconnected"),
@@ -259,6 +261,7 @@ impl<'d> App<'d> {
             if now_connected != self.status.wifi_connected {
                 self.status.wifi_connected = now_connected;
                 if !self.status.wifi_connected {
+                    self.shared.power.network_lost();
                     self.status.pc_online = false;
                 }
                 // Calendar滞在中もヘッダー(Wi-Fiランプ等)が破綻しないよう追随する。
@@ -346,11 +349,16 @@ impl<'d> App<'d> {
 
     fn poll_pc_status(
         &mut self,
+        wifi: Option<&net::Wifi>,
         notifier: Option<&telegram::Notifier>,
         display_ok: bool,
     ) -> Result<(), Box<dyn Error>> {
         if self.status.wifi_connected && self.status_at.elapsed() >= STATUS_INTERVAL {
             self.status_at = Instant::now();
+            let Some(wifi) = wifi.filter(|w| w.is_up()) else {
+                self.shared.power.network_lost();
+                return Ok(());
+            };
             let previous_online = self.status.pc_online;
             let addr_text = self.shared.settings.pc_status_addr();
             if addr_text != self.status_target_text {
@@ -368,14 +376,21 @@ impl<'d> App<'d> {
                 self.status_dns_tried = true;
                 self.status_targets = net::resolve_status_addr_once(&self.status_target_text);
             }
-            let now_online =
+            let observed =
                 net::check_pc_online_cached(&self.status_targets, net::STATUS_PROBE_TIMEOUT);
-            if now_online != self.status.pc_online {
-                self.status.pc_online = now_online;
-                println!("PC status changed: online={}", self.status.pc_online);
+            if !wifi.is_up() {
+                self.shared.power.network_lost();
+                return Ok(());
             }
-
-            self.notify_pc_state(now_online, notifier);
+            if let Some(now_online) = observed {
+                if now_online != previous_online {
+                    self.status.pc_online = now_online;
+                    println!("PC status changed: online={now_online}");
+                }
+                self.notify_pc_state(now_online, notifier);
+            } else {
+                self.shared.power.network_lost();
+            }
 
             // 表示内容が変わったときだけ描き直す。`draw_main`は全画面消去から
             // 始まるため、10秒ごとに無条件で呼ぶとその周期で画面がちらつく。

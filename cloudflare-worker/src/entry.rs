@@ -1,6 +1,6 @@
 use crate::{
     ALEXA_DELIVERY_TTL_SECS, ALEXA_PATH, DO_BINDING, DO_NAME, MAX_ALEXA_BODY_BYTES, PUSH_PATH,
-    WsUpgrade, alexa_cert_url_ok, alexa_request_fresh, alexa_response_json, decide_push_reply,
+    WsUpgrade, alexa_cert_url_ok, alexa_request_time, alexa_response_json, decide_push_reply,
     decide_ws_upgrade, decode_alexa_signature, deliver_alexa_once, is_bearer_authorized,
     is_skill_allowed, is_ws_auth_valid, leaf_cert_rsa_public_key, parse_alexa_request,
     parse_leaf_pem, parse_put_body, parse_ws_query, plan_alexa, push_message,
@@ -137,9 +137,11 @@ impl PushHub {
         let (Some(command), Some(created_at)) = (command, created_at) else {
             return Response::error("bad request", 400);
         };
-        let message = push_message(command, created_at);
         let sockets = self.state.get_websockets();
         let send = || {
+            let Some(message) = push_message(command, created_at, now_unix()) else {
+                return 0;
+            };
             sockets
                 .iter()
                 .filter(|ws| ws.send_with_str(&message).is_ok())
@@ -269,9 +271,9 @@ async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
         return Response::error("bad request", 400);
     };
     let now = now_unix();
-    if !alexa_request_fresh(&view.timestamp, now) {
+    let Some(created_at) = alexa_request_time(&view.timestamp, now) else {
         return Response::error("bad request", 400);
-    }
+    };
     let skill_id = env.secret(SKILL_ID_BINDING)?.to_string();
     if !is_skill_allowed(view.application_id.as_deref(), &skill_id) {
         return Response::error("bad request", 400);
@@ -295,7 +297,10 @@ async fn handle_alexa(mut req: Request, env: &Env) -> Result<Response> {
     );
     let delivered = match planned {
         None => false,
-        Some(command) => forward_to_push(env, command, now, Some(&view.request_id))
+        Some(_) if !alexa_command::command_is_fresh(created_at, now_unix()) => {
+            return Response::error("bad request", 400);
+        }
+        Some(command) => forward_to_push(env, command, created_at, Some(&view.request_id))
             .await
             .unwrap_or(false),
     };
