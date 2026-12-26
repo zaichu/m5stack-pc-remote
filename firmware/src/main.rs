@@ -327,7 +327,7 @@ impl<'d> App<'d> {
                 }
             }
             // 毎秒この判定を回すことで5回=約5秒で確定する。読み取り失敗(None)の間は
-            // 前回値を観測するので、失敗が通知を誘発しない。
+            // 判定を進めず、欠測そのものでは通知しない。
             // 停電ではルーターも落ちるため、復帰後に「戻りました」だけ届くことがある。
             if let Some(known) = self.status.battery {
                 let (next_power, should_notify) = self.power_notify.poll(known.powered);

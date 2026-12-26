@@ -14,7 +14,7 @@ pub const FULL_CHARGE_VOLTS: f32 = 4.10;
 pub enum PowerState {
     /// 充電電流が流れている。
     Charging,
-    /// 給電されているが充電していない(充電器が満充電と判断して停止中)。
+    /// 給電されているが充電していない。
     Powered,
     /// 給電なし(電池駆動)。
     OnBattery,
@@ -97,7 +97,8 @@ pub fn lamp_label(percent: u8, state: PowerState) -> String {
 pub fn status_ja(percent: u8, state: PowerState) -> String {
     match state {
         PowerState::Charging => format!("{percent}% 充電中"),
-        PowerState::Powered => format!("{percent}% 満充電・給電中"),
+        PowerState::Powered if percent == 100 => format!("{percent}% 満充電・給電中"),
+        PowerState::Powered => format!("{percent}% 給電中"),
         PowerState::OnBattery => format!("{percent}% 電池駆動"),
     }
 }
@@ -298,6 +299,14 @@ mod tests {
         assert_eq!(status_ja(95, PowerState::Charging), "95% 充電中");
         assert_eq!(status_ja(100, PowerState::Powered), "100% 満充電・給電中");
         assert_eq!(status_ja(95, PowerState::OnBattery), "95% 電池駆動");
+    }
+
+    #[test]
+    fn powered_below_full_does_not_claim_full_charge() {
+        let percent = battery_percent(3.85, true, false);
+        let status = status_ja(percent, classify(false, true));
+        assert!(!status.contains("満充電"));
+        assert!(status.contains("給電中"));
     }
 
     #[test]

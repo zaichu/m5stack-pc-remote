@@ -1,6 +1,9 @@
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use esp_idf_svc::timer::EspTaskTimerService;
+use ntp_sync::DailyReport;
+
 use crate::app_config::AppConfig;
 use crate::net;
 use crate::settings::RuntimeSettings;
@@ -11,66 +14,27 @@ use super::{Api, FIRMWARE_VERSION, HttpsLock, allowed_chat_id, ensure_root_ca, i
 /// スレッドが無駄に起きる。1分あれば時刻単位の判定には十分。
 const DAILY_REPORT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// 1日1回の定期レポートの送信判定。
-///
-/// SNTP同期後のwall clockから「ローカル時刻の何日目か」と「何時か」を整数演算で
-/// 求める。tzデータベースを持たない環境なので、設定のUTCオフセットだけを使う。
-struct DailyReport {
-    /// 最後に送った日(UNIX epochからのローカル日数)。同じ日には二度送らない。
-    last_sent_day: Option<i64>,
-}
-
-impl DailyReport {
-    fn new(config: &AppConfig) -> Self {
-        // 起動時点で既に送信時刻を過ぎているなら、その日の分は送信済みとして扱う。
-        // M5Stackの再起動のたびに同じ日のレポートが届くのを防ぐため。
-        //
-        // まだ送信時刻より前なら未送信のままにする。ここで無条件に送信済みへ
-        // すると、送信時刻の前にM5Stackを再起動しただけでその日の分が飛んでしまう
-        // (例: 8時に再起動 → 9時のレポートが翌日まで来ない)。
-        let last_sent_day = Self::local_now(config)
-            .and_then(|(day, hour)| (hour >= config.daily_report_hour).then_some(day));
-        Self { last_sent_day }
-    }
-
-    /// (ローカル日数, ローカル時)を返す。NTP未同期なら None。
-    fn local_now(config: &AppConfig) -> Option<(i64, i64)> {
-        let unix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs()
-            .cast_signed();
-        if !net::is_ntp_synced(unix) {
-            return None;
-        }
-        let local = unix + config.timezone_offset_hours * 3600;
-        Some((local.div_euclid(86_400), local.rem_euclid(86_400) / 3600))
-    }
-
-    /// 送信すべき時刻なら(対象日, レポート本文)を返す。
-    ///
-    /// ここでは「送信済み」にしない。送信に失敗した日を既済にしてしまうと、
-    /// その日のレポートが黙って落ちる。成功後に`mark_sent()`を呼ぶこと。
-    fn due_report(&self, config: &AppConfig, settings: &RuntimeSettings) -> Option<(i64, String)> {
-        if !(0..=23).contains(&config.daily_report_hour) {
-            return None;
-        }
-        let (day, hour) = Self::local_now(config)?;
-        if hour != config.daily_report_hour || self.last_sent_day == Some(day) {
-            return None;
-        }
-
-        let online = net::check_pc_online(&settings.pc_status_addr(), net::STATUS_PROBE_TIMEOUT);
-        Some((
-            day,
-            format!("定期レポート\nPC: {}", net::pc_online_label_ja(online)),
-        ))
-    }
-
-    /// 送信に成功した日を記録する。以降その日は送らない。
-    const fn mark_sent(&mut self, day: i64) {
-        self.last_sent_day = Some(day);
-    }
+fn due_report(
+    schedule: &mut DailyReport,
+    config: &AppConfig,
+    settings: &RuntimeSettings,
+) -> Option<(i64, String)> {
+    // 通知スレッドはWi-Fi接続後に始まるため、端末の起動からの経過時間を使う。
+    let uptime = EspTaskTimerService::new().ok()?.now();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let day = schedule.due_day(
+        now,
+        uptime,
+        config.timezone_offset_hours,
+        config.daily_report_hour,
+    )?;
+    let online = net::check_pc_online(&settings.pc_status_addr(), net::STATUS_PROBE_TIMEOUT);
+    Some((
+        day,
+        format!("定期レポート\nPC: {}", net::pc_online_label_ja(online)),
+    ))
 }
 
 /// UIスレッドからTelegramへ能動的に通知を送るためのハンドル。
@@ -109,7 +73,7 @@ pub fn start_notifier(
     let spawned = std::thread::Builder::new()
         .stack_size(12 * 1024)
         .spawn(move || {
-            let mut schedule = DailyReport::new(&api.config);
+            let mut schedule = DailyReport::default();
             let started = Instant::now();
             let mut firmware_schedule = notify_stable::FirmwareCheckSchedule::default();
             let mut firmware_notice = notify_stable::FirmwareNotice::default();
@@ -141,9 +105,6 @@ pub fn start_notifier(
                     }
                 }
 
-                // CA storeの確認は`due_report()`より前に行う。`due_report()`は
-                // 返した時点で「その日は送信済み」と記録するため、後段で失敗すると
-                // その日のレポートが黙って落ちる。
                 if let Err(e) = ensure_root_ca() {
                     println!("telegram: root CA install failed: {e}");
                     continue;
@@ -159,7 +120,7 @@ pub fn start_notifier(
                 }
                 // 送信できた日だけ既済にする。失敗した場合は次のループで
                 // 再送する(送信時刻のうちは何度でも試す)。
-                if let Some((day, text)) = schedule.due_report(&api.config, &settings)
+                if let Some((day, text)) = due_report(&mut schedule, &api.config, &settings)
                     && api.send_message(chat_id, &text)
                 {
                     schedule.mark_sent(day);
