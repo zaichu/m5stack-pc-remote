@@ -196,6 +196,9 @@ fn run_bridge(permit: Permitted<'_>, action: PowerAction) {
         CommandOutcome::Accepted => {
             println!("alexa bridge accepted: {}", action.slug());
         }
+        CommandOutcome::DryRun => {
+            println!("alexa bridge test mode: {}", action.slug());
+        }
         CommandOutcome::Rejected(code) => {
             println!("alexa bridge rejected: {} ({code})", action.slug());
         }

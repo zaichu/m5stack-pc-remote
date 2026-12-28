@@ -176,9 +176,9 @@ bash scripts/telegram-set-commands.sh
 
 書き込み後、M5Stack画面右上の `TG` ランプが緑になればTelegram連携が有効です(赤はエラー、暗色は無効)。placeholderのままだと `TG` ランプは暗色になり、Telegram機能だけが無効化されます(タッチUI・WOL・STATUSは通常どおり動作します)。
 
-Telegramアプリから許可したuser idのアカウントで、bot宛てに以下を送信します。
+以下の操作は、許可したuser idのアカウントとbotの個人チャットだけで受け付けます。
 
-- `/status`: PCのオン/オフと電源操作の可否、M5Stackのバッテリー状態とファームウェアバージョンを、操作ボタン付きで返信します。
+- `/status`: PCの状態（オン・オフ・不明）と電源操作の可否、M5Stackのバッテリー状態とファームウェアバージョンを、操作ボタン付きで返信します。状態が不明の間は電源操作ボタンを表示しません。再取得はできます。
 - `/wake`: Wake-on-LANを送信し、成功/失敗を返信します。
  - `/reboot` / `/shutdown` / `/sleep`: 即実行せず、日本語の確認メッセージが返信されます。メッセージには「再起動」「シャットダウン」「スリープ」ボタンと「キャンセル」ボタン(インラインキーボード)が付いており、タップするだけで確定/キャンセルできます。ボタンを使わない場合は、同じメッセージに記載された `/confirm_reboot <nonce>`、`/confirm_shutdown <nonce>`、`/confirm_sleep <nonce>` を手入力しても構いません(後方互換)。nonceは `telegram_confirm_ttl_secs`（秒）の間だけ有効（既定 60秒）で、ボタンタップ・コマンド入力・キャンセル・期限切れのいずれか1回で消費され、以降は再利用できません。
  - `/update`: manifestのversionとsizeを提示してから確認を求め、確定後にfirmwareを更新して自動でM5Stackを再起動します。新しいfirmwareは起動自己診断を通るまでvalidにならず、通らないままM5Stackが再起動すると旧版へ戻ります。

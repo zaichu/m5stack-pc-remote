@@ -104,7 +104,7 @@ impl Client {
         drop(guard);
         self.cursor.after_ota();
         if chat_id != 0 {
-            self.pending_ota_results.push((chat_id, result));
+            self.pending_ota_results.push((chat_id, result, 0));
         }
     }
 

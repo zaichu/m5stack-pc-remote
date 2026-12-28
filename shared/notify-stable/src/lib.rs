@@ -432,6 +432,17 @@ pub fn ota_progress_percent(received: u64, total: u64) -> u8 {
 /// ダウンロードが止まる)。
 pub const OTA_PROGRESS_STEP_PERCENT: u8 = 5;
 
+pub fn notify_ota_results(
+    pending: &mut Vec<(i64, String, u8)>,
+    mut send: impl FnMut(i64, &str) -> bool,
+) {
+    const MAX_ATTEMPTS: u8 = 3;
+    pending.retain_mut(|(chat_id, text, attempts)| {
+        *attempts += 1;
+        !send(*chat_id, text) && *attempts < MAX_ATTEMPTS
+    });
+}
+
 pub fn notify_ota_progress(
     last: &mut Option<String>,
     text: String,
@@ -710,6 +721,30 @@ mod ota_progress_tests {
     use super::{
         OTA_PROGRESS_STEP_PERCENT, ota_applying_text, ota_progress_percent, ota_progress_text,
     };
+
+    #[test]
+    fn only_failed_results_are_retried_at_most_twice() {
+        let mut pending = vec![(1, "a".into(), 0), (2, "b".into(), 0), (3, "c".into(), 0)];
+        let mut attempts = Vec::new();
+        for round in 0..5 {
+            super::notify_ota_results(&mut pending, |id, text| {
+                attempts.push((id, text.to_owned()));
+                id == 1 || (id == 2 && round == 1)
+            });
+        }
+        assert_eq!(pending, []);
+        assert_eq!(
+            attempts,
+            [
+                (1, "a".into()),
+                (2, "b".into()),
+                (3, "c".into()),
+                (2, "b".into()),
+                (3, "c".into()),
+                (3, "c".into()),
+            ]
+        );
+    }
 
     #[test]
     fn progress_skips_duplicates_and_stops_after_first_failure() {

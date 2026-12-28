@@ -92,7 +92,7 @@ m5stack-pc-bridge側に同じbot tokenを置く条件付き許容については
 
 外部STATUSはM5Stackがその場でPCへTCP connect probeし、結果をTelegramへ返します。
 
-`/status` の応答はHTML形式で、PCのオン/オフと電源操作の可否、M5Stackのバッテリー状態とfirmwareバージョンを示し、操作や再取得のインラインボタンを付けます。
+`/status` の応答はHTML形式で、PCの状態（オン・オフ・不明）と電源操作の可否、M5Stackのバッテリー状態とfirmwareバージョンを示します。通信経路のエラーなどで状態が不明な間は、電源操作ボタンを表示しません。再取得はできます。
 
 応答本文とボタンの詳細な正本は[用語集](glossary.md)を参照してください。
 
@@ -109,6 +109,8 @@ m5stack-pc-bridge側に同じbot tokenを置く条件付き許容については
 3. 許可ユーザーが確定ボタンをタップするか、`/confirm_reboot <nonce>`、`/confirm_shutdown <nonce>`、`/confirm_sleep <nonce>` を送る。
 4. M5Stackがm5stack-pc-bridgeへ既存のHMAC署名付きPOSTを送る。
 
+テストモード（`dry_run=true`）では未実行と表示し、スリープ後の停止通知の抑止も行いません。
+
 `/sleep` のbridge側は `shutdown.exe` ではなく `SetSuspendState` のAPI呼び出しで実行する。`SetSuspendState` は復帰まで戻らないため、bridgeは受理応答(200)を先に返し、応答送信後に別スレッドで短い遅延(750ms)を置いてからスリープを実行する。200の意味は実行成功ではなく受理(実行開始)で、本文の `result` も `"accepted"` になる。実行の成否は応答に含められず、監査ログの追記とサーバログにだけ残る。スリープ指示の直後、PCはTCP probeに応答しなくなり「オフ」に見えるため、M5Stackはオフになるのを待ってから(`Armed`)、オフ確認後はオンに戻るまで(`Suppressing`)「PCが停止しました。」の通知を抑止する(復帰の「PCが起動しました。」は送る)。指示後にオフにならないまま一定回数(`SLEEP_ARM_MAX_POLLS`)のSTATUS確認を超えたら抑止をやめ、後の本物のオフ通知を妨げない。
 
 キャンセルボタンをタップした場合はpending確認だけを消費し、m5stack-pc-bridgeへは何も送りません。ボタン経由(`callback_query`)でも `from.id` を `TELEGRAM_ALLOWED_USER_ID` と厳密一致で検証し、Telegram仕様に従って `answerCallbackQuery` を必ず呼びます。m5stack-pc-bridge側の `confirm: true` 必須条件は維持します。
@@ -122,6 +124,8 @@ m5stack-pc-bridge側に同じbot tokenを置く条件付き許容については
 3. M5Stackがlong pollingのHTTPS接続を閉じ、manifestを再取得して署名を検証する。確認時の版・サイズ・SHA-256がすべて一致した場合だけOTA(非activeスロットへの書込とboot切替)を実行し、完了後にM5Stackを再起動する。更新日時だけが変わった場合は同じ配信物として扱う。
 
 `/update` は `/lock` 中は拒否されます。新しいfirmwareはpending状態で起動し、起動自己診断(画面初期化とWi-Fi接続の確認)を通過したときだけ自分をvalidとマークします。診断を通らないままM5Stackが再起動すると旧slotへ自動で戻ります。
+
+更新失敗の通知は、`getUpdates` で新着がないときに送ります。送れなかった分だけ次の空応答で再試行し、初回を含めて最大3回で打ち切ります。
 
 ## poll間隔
 
@@ -200,7 +204,7 @@ m5stack-pc-bridge側に同じbot tokenを置く条件付き許容については
 - `firmware/src/telegram.rs` が `getUpdates` によるlong pollingを専用スレッドで実行する。タッチUI/STATUS更新のメインループを長時間ブロックしない。
 - `TELEGRAM_BOT_TOKEN` / `TELEGRAM_ALLOWED_USER_ID` が未設定(placeholderまたは空)の場合はタスクを起動せず、画面右上の `TG` ランプは暗色(無効)になる。既存のタッチUI・WOL・STATUSはそのまま動作する。
 - `from.id` が `TELEGRAM_ALLOWED_USER_ID` と一致しないupdateは無視し、返信しない。処理済みの `update_id` の次を `offset` として保持し、再処理しない。起動直後は `getUpdates` のtimeoutを0秒にし、空応答が返るまで古い命令を実行せずに読み捨てる。空応答を確認してから起動通知を送り、通常のlong pollingに移る。
-- `/status` はPCのオン/オフと電源操作の可否、M5Stackのバッテリー状態とfirmwareバージョンを返す。PCのオン/オフ判定はTCP connect probeを使う。
+- `/status` はPCの状態と電源操作の可否、M5Stackのバッテリー状態とfirmwareバージョンを返す。PCの状態判定はTCP connect probeを使う。
 - `/wake` はWake-on-LAN送信処理を呼び、成功/失敗を返信する。
  - `/reboot` / `/shutdown` / `/sleep` は即実行せず、6文字の確認nonce(RAM上のみ、`TELEGRAM_CONFIRM_TTL_SECS`（秒、既定 60秒）でTTL)を発行し、確定/キャンセルのインラインキーボード付きで `/confirm_reboot <nonce>` / `/confirm_shutdown <nonce>` / `/confirm_sleep <nonce>` を案内する。
 - 確定ボタン・キャンセルボタン・`/confirm_reboot <nonce>` / `/confirm_shutdown <nonce>` / `/confirm_sleep <nonce>` のいずれも、nonce一致・TTL内・action一致のときだけ実行し、m5stack-pc-bridgeへのHMAC署名付きPOSTを呼ぶ。成功/失敗/キャンセル/nonce不一致/期限切れのいずれでもnonceを消費し、再利用・ブルートフォースを防ぐ。
@@ -224,7 +228,7 @@ m5stack-pc-bridge側に同じbot tokenを置く条件付き許容については
 - Bot tokenが漏れると第三者がbot APIへアクセスできる。BotFatherでrevokeし、M5Stackのconfigを更新する。
 - Telegramアカウントが乗っ取られると許可ユーザーとして操作される。スマホ側のロックとTelegramの二段階認証を有効にする。
 - M5Stackがネットワーク未接続なら外部操作はできない。
-- `/status` のPCのオン/オフはリクエスト時にTCP connect probeを実行して判定する。
+- `/status` のPCの状態はリクエスト時にTCP connect probeを実行して判定する。
 
 ## 参照
 

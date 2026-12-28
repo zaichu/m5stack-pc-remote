@@ -49,7 +49,7 @@ enum Event {
 thread_local! {
     static EVENTS: RefCell<Vec<Event>> = const { RefCell::new(Vec::new()) };
     static WOL_OK: Cell<bool> = const { Cell::new(true) };
-    static ONLINE: Cell<bool> = const { Cell::new(false) };
+    static ONLINE: Cell<Option<bool>> = const { Cell::new(Some(false)) };
     static RESPONSE: Cell<CommandOutcome> = const { Cell::new(CommandOutcome::Accepted) };
 }
 
@@ -63,7 +63,7 @@ mod net {
         WOL_OK.get().then_some(()).ok_or("failed")
     }
 
-    pub fn check_pc_online(_: &str, _: Duration) -> bool {
+    pub fn check_pc_online(_: &str, _: Duration) -> Option<bool> {
         EVENTS.with_borrow_mut(|log| log.push(Event::Probe));
         ONLINE.get()
     }
@@ -76,6 +76,7 @@ mod bridge_client {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum CommandOutcome {
         Accepted,
+        DryRun,
         Rejected(u16),
         Failed,
     }
@@ -185,7 +186,7 @@ fn wake_uses_displayed_status_or_probes_after_sending() {
             .execute(source, |permit: power::Permitted<'_>| permit.wake())
             .unwrap()
     };
-    ONLINE.set(true);
+    ONLINE.set(Some(true));
     assert!(wake(Source::Panel { pc_online: false }));
     assert_eq!(EVENTS.take(), [Event::Wake]);
     assert!(matches!(
@@ -197,7 +198,11 @@ fn wake_uses_displayed_status_or_probes_after_sending() {
         assert_eq!(EVENTS.take(), [Event::Wake, Event::Probe]);
         assert_eq!(power.observe(true).wake, None);
     }
-    ONLINE.set(false);
+    ONLINE.set(None);
+    assert!(wake(Source::Alexa));
+    assert_eq!(EVENTS.take(), [Event::Wake, Event::Probe]);
+    assert_eq!(power.observe(true).wake, None);
+    ONLINE.set(Some(false));
     assert!(wake(Source::Alexa));
     assert_eq!(EVENTS.take(), [Event::Wake, Event::Probe]);
     WOL_OK.set(false);
@@ -212,6 +217,7 @@ fn wake_uses_displayed_status_or_probes_after_sending() {
 #[test]
 fn only_accepted_sleep_suppresses_off_until_resume() {
     for result in [
+        CommandOutcome::DryRun,
         CommandOutcome::Rejected(403),
         CommandOutcome::Failed,
         CommandOutcome::Accepted,

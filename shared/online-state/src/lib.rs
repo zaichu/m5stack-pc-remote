@@ -83,6 +83,13 @@ pub fn bridge_response_accepted(status: u16) -> bool {
     (200..300).contains(&status)
 }
 
+pub fn bridge_command_dry_run(body: &[u8]) -> Result<bool, &'static str> {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value["dry_run"].as_bool())
+        .ok_or("invalid bridge command response")
+}
+
 /// `agent_online` がJSONの `true` のときだけtrueを返す。不正JSON・キー欠落・
 /// 想定外の型・空本文はすべてfalse(解釈不能を「応答あり」へ倒さない)。
 pub fn bridge_status_online(body: &[u8]) -> bool {
@@ -95,9 +102,26 @@ pub fn bridge_status_online(body: &[u8]) -> bool {
         .unwrap_or(false)
 }
 
+/// 接続拒否でもホストは応答している。全候補がオフと判定できたときだけオフにする。
+pub fn pc_online_from_probes(
+    probes: impl IntoIterator<Item = Result<(), std::io::ErrorKind>>,
+) -> Option<bool> {
+    use std::io::ErrorKind::{ConnectionRefused, HostUnreachable, TimedOut};
+    let mut offline = false;
+    let mut unknown = false;
+    for probe in probes {
+        match probe {
+            Ok(()) | Err(ConnectionRefused) => return Some(true),
+            Err(TimedOut | HostUnreachable) => offline = true,
+            Err(_) => unknown = true,
+        }
+    }
+    (offline && !unknown).then_some(false)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct PcStatusSnapshot {
-    pub pc_online: bool,
+    pub pc_online: Option<bool>,
     pub bridge_online: bool,
     pub locked: bool,
 }
@@ -105,6 +129,7 @@ pub struct PcStatusSnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PcControlStatus {
     Locked,
+    Unknown,
     Off,
     Ready,
     BridgeUnavailable,
@@ -115,7 +140,11 @@ impl From<PcStatusSnapshot> for PcControlStatus {
         match snapshot {
             PcStatusSnapshot { locked: true, .. } => Self::Locked,
             PcStatusSnapshot {
-                pc_online: false, ..
+                pc_online: None, ..
+            } => Self::Unknown,
+            PcStatusSnapshot {
+                pc_online: Some(false),
+                ..
             } => Self::Off,
             PcStatusSnapshot {
                 bridge_online: true,
@@ -141,6 +170,11 @@ pub const STATUS_CB_UNLOCK: &str = "lock:off";
 
 pub fn callback_allowed_while_locked(data: &str) -> bool {
     matches!(data, STATUS_CB_UNLOCK | STATUS_CB_REFRESH)
+}
+
+pub fn telegram_private_chat_id(from_id: i64, chat: &serde_json::Value) -> Option<i64> {
+    (from_id > 0 && chat["type"] == "private" && chat["id"].as_i64() == Some(from_id))
+        .then_some(from_id)
 }
 
 /// 編集済みならtrue、同じ内容が既に表示されていればfalse。
@@ -187,7 +221,7 @@ pub fn status_buttons(status: PcControlStatus) -> Vec<&'static [StatusButton]> {
             label: "🔓 ロックを解除",
             data: STATUS_CB_UNLOCK,
         }],
-        PcControlStatus::BridgeUnavailable => &[],
+        PcControlStatus::Unknown | PcControlStatus::BridgeUnavailable => &[],
     };
     if first.is_empty() {
         vec![REFRESH_ROW]
@@ -220,6 +254,7 @@ pub fn status_message_html(
         PcControlStatus::Locked => {
             "🔒 操作をロック中\n解除するまで起動・再起動・シャットダウンはできません"
         }
+        PcControlStatus::Unknown => "通信を確認してください。",
         PcControlStatus::Off => "起動できます",
         PcControlStatus::Ready => "再起動・シャットダウンができます",
         PcControlStatus::BridgeUnavailable => {
@@ -237,6 +272,18 @@ pub fn status_message_html(
 #[cfg(test)]
 mod bridge_status_tests {
     use super::{BRIDGE_STATUS_PATH, bridge_response_accepted, bridge_status_online};
+
+    #[test]
+    fn command_requires_an_explicit_mode() {
+        use super::bridge_command_dry_run;
+        for dry_run in [true, false] {
+            let body = format!(r#"{{"result":"accepted","dry_run":{dry_run}}}"#);
+            assert_eq!(bridge_command_dry_run(body.as_bytes()), Ok(dry_run));
+        }
+        for body in ["", "{}", r#"{"dry_run":"true"}"#, r#"{"dry_run":false"#] {
+            assert!(bridge_command_dry_run(body.as_bytes()).is_err());
+        }
+    }
 
     #[test]
     fn accepts_only_2xx_responses() {
@@ -308,6 +355,24 @@ mod status_text_tests {
     };
 
     #[test]
+    fn only_the_senders_private_chat_is_accepted() {
+        use super::telegram_private_chat_id;
+        use serde_json::json;
+        let chat = json!({"type":"private","id":42});
+        assert_eq!(telegram_private_chat_id(42, &chat), Some(42));
+        assert_eq!(telegram_private_chat_id(43, &chat), None);
+        for other in [
+            json!({"type":"group","id":42}),
+            json!({"type":"supergroup","id":-42}),
+            json!({"id":42}),
+            json!({"type":"private"}),
+            json!(null),
+        ] {
+            assert_eq!(telegram_private_chat_id(42, &other), None);
+        }
+    }
+
+    #[test]
     fn edit_distinguishes_unchanged_content_from_other_errors() {
         use super::telegram_edit_result;
         let unchanged =
@@ -328,11 +393,42 @@ mod status_text_tests {
 
     fn status(pc_online: bool, bridge_online: bool, locked: bool) -> PcControlStatus {
         PcStatusSnapshot {
-            pc_online,
+            pc_online: Some(pc_online),
             bridge_online,
             locked,
         }
         .into()
+    }
+
+    #[test]
+    fn route_failure_or_no_address_leaves_only_refresh_until_recovery() {
+        use super::pc_online_from_probes;
+        use std::io::ErrorKind::{
+            ConnectionRefused, HostUnreachable, NetworkUnreachable, TimedOut,
+        };
+        for probes in [
+            vec![],
+            vec![Err(NetworkUnreachable)],
+            vec![Err(TimedOut), Err(NetworkUnreachable)],
+            vec![Err(NetworkUnreachable), Err(HostUnreachable)],
+        ] {
+            let snapshot = PcStatusSnapshot {
+                pc_online: pc_online_from_probes(probes),
+                bridge_online: false,
+                locked: false,
+            };
+            assert_eq!(PcControlStatus::from(snapshot), PcControlStatus::Unknown);
+            assert_eq!(data(snapshot.into()), vec![vec![STATUS_CB_REFRESH]]);
+        }
+        assert_eq!(
+            pc_online_from_probes([Err(TimedOut), Err(HostUnreachable)]),
+            Some(false)
+        );
+        assert_eq!(
+            pc_online_from_probes([Err(NetworkUnreachable), Err(ConnectionRefused)]),
+            Some(true)
+        );
+        assert_eq!(pc_online_from_probes([Ok(())]), Some(true));
     }
 
     fn render(

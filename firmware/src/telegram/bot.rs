@@ -223,7 +223,7 @@ pub struct Client {
     /// hostテストで取りこぼしなしを固定する。
     cursor: UpdateCursor,
     boot_notifier: Option<super::Notifier>,
-    pending_ota_results: Vec<(i64, String)>,
+    pending_ota_results: Vec<(i64, String, u8)>,
     pending: Confirmation<PendingKind>,
     /// 設定変更ボタンを押した後、値の入力を待っている項目。
     pending_input: Option<PendingInput>,
@@ -299,9 +299,9 @@ impl Client {
             None => "不明".to_string(),
         };
         let locked = self.power.is_locked();
-        // ロック中・PCがオフなら結果を使わないので、bridgeへの800msの待ちを作らない。
+        // 操作できる可能性があるときだけbridgeへの800msの待ちを許容する。
         let bridge_online = !locked
-            && online
+            && online == Some(true)
             && bridge_client::check_bridge_online(
                 self.config.as_ref(),
                 &self.settings.pc_ip_address(),
@@ -523,6 +523,7 @@ impl Client {
             Err(Denied::Ota) => OTA_RETRY.to_string(),
             Err(Denied::Locked) => LOCKED_REPLY.to_string(),
             Ok(CommandOutcome::Accepted) => bridge_client::accepted_text(action),
+            Ok(CommandOutcome::DryRun) => bridge_client::dry_run_text(action),
             Ok(CommandOutcome::Rejected(code)) => bridge_client::rejected_text(action, code),
             Ok(CommandOutcome::Failed(e)) => {
                 println!("bridge command failed: {e}");
@@ -730,6 +731,13 @@ impl Client {
             return;
         }
 
+        let Some(chat_id) =
+            online_state::telegram_private_chat_id(from_id, &callback["message"]["chat"])
+        else {
+            self.api
+                .answer_callback_query(&id, "個人チャットで操作してください。");
+            return;
+        };
         let data = callback["data"].as_str().unwrap_or_default();
         let Some(parsed) = Self::parse_callback_data(data) else {
             // nonceを含み得るためdata本体は出さない。種類だけ分かれば切り分けできる。
@@ -743,10 +751,6 @@ impl Client {
             self.api.answer_callback_query(&id, "操作はロック中です");
             return;
         }
-
-        let chat_id = callback["message"]["chat"]["id"]
-            .as_i64()
-            .unwrap_or_default();
 
         if self.cursor.stale_callbacks()
             && matches!(
@@ -859,7 +863,10 @@ impl Client {
             self.record_unauthorized_access();
             return;
         }
-        let chat_id = message["chat"]["id"].as_i64().unwrap_or_default();
+        let Some(chat_id) = online_state::telegram_private_chat_id(from_id, &message["chat"])
+        else {
+            return;
+        };
         let text = message["text"].as_str().unwrap_or_default().trim();
         if text.is_empty() {
             return;
@@ -882,7 +889,6 @@ impl Client {
             Some((c, a)) => (c, a.trim()),
             None => (text, ""),
         };
-        // グループチャットでTelegramが付ける `@botname` suffixを外す。
         let command = command.split('@').next().unwrap_or(command);
         if self.cursor.command_expired(
             command,
@@ -916,9 +922,9 @@ impl Client {
             return;
         }
         if results.is_empty() {
-            for (chat_id, result) in std::mem::take(&mut self.pending_ota_results) {
-                self.api.send_message(chat_id, &result);
-            }
+            notify_stable::notify_ota_results(&mut self.pending_ota_results, |chat_id, result| {
+                self.api.send_message(chat_id, result)
+            });
         }
         for item in results {
             // 受信した種類だけ残す。本文やnonceは出さない。
