@@ -19,20 +19,14 @@ pub fn should_read(pending: bool, elapsed_since_read: Duration) -> bool {
     pending || elapsed_since_read >= FULL_READ_INTERVAL
 }
 
-/// ACINで給電を確認できたらVBUSの読み出しは省く。給電断の確定には両方の値が必要。
-pub fn power_flags(
-    charging: Option<bool>,
-    acin: Option<bool>,
-    read_vbus: impl FnOnce() -> Option<bool>,
-) -> Option<(bool, bool)> {
-    let charging = charging?;
-    let powered = match acin {
-        Some(true) => true,
-        Some(false) => read_vbus()?,
-        None if read_vbus() == Some(true) => true,
-        None => return None,
-    };
-    Some((charging, powered))
+pub const fn power_flags(status: u8) -> (bool, bool) {
+    const CHARGING: u8 = 1 << 2;
+    const ACIN_PRESENT: u8 = 1 << 7;
+    const VBUS_PRESENT: u8 = 1 << 5;
+    (
+        status & CHARGING != 0,
+        status & (ACIN_PRESENT | VBUS_PRESENT) != 0,
+    )
 }
 
 #[cfg(test)]
@@ -40,31 +34,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn incomplete_reads_do_not_imply_power_loss() {
-        assert_eq!(power_flags(Some(false), None, || Some(false)), None);
-        assert_eq!(power_flags(Some(false), Some(false), || None), None);
-        assert_eq!(power_flags(Some(false), None, || None), None);
-    }
-
-    #[test]
-    fn missing_charging_state_is_unknown_even_when_powered() {
-        assert_eq!(power_flags(None, Some(true), || None), None);
-    }
-
-    #[test]
-    fn either_input_confirms_power_but_both_must_confirm_loss() {
-        assert_eq!(
-            power_flags(Some(true), Some(true), || unreachable!()),
-            Some((true, true))
-        );
-        assert_eq!(
-            power_flags(Some(false), None, || Some(true)),
-            Some((false, true))
-        );
-        assert_eq!(
-            power_flags(Some(false), Some(false), || Some(false)),
-            Some((false, false))
-        );
+    fn charging_and_input_presence_are_independent_of_other_flags() {
+        for status in 0..=u8::MAX {
+            let charging = status & 0x04 != 0;
+            let powered = status & 0x80 != 0 || status & 0x20 != 0;
+            assert_eq!(power_flags(status), (charging, powered), "{status:#04x}");
+        }
     }
 
     #[test]

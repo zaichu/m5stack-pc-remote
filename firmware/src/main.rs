@@ -280,8 +280,7 @@ impl<'d> App<'d> {
         };
         if now_telegram != self.status.telegram {
             self.status.telegram = now_telegram;
-            // Calendar滞在中もヘッダー(Telegramランプ)が破綻しないよう追随する。
-            self.refresh_current_screen()?;
+            self.refresh_header()?;
         }
         Ok(())
     }
@@ -310,23 +309,11 @@ impl<'d> App<'d> {
                 // pollingスレッドはI2Cを持たないため、読み取り結果の値を共有する。
                 // 変化の有無に関わらず毎回書く。1秒に1回のMutex獲得は無視できる。
                 *telegram::lock_battery(&self.shared.battery) = now_battery;
-                // 表示に使う値が変わったときだけ描き直す。毎回描くとちらつく。
-                // 判定式はhostテスト済みの `battery::needs_redraw` を使う。
-                // 描き直しはヘッダー帯だけ(`redraw_header`)にし、全画面clearは
-                // しない。バッテリー表示はヘッダー内にしか無いため(判定自体は
-                // PR #161のまま変えない)。
                 let prev_state = self.status.battery.map(board::Battery::display_state);
                 let next_state = now_battery.map(board::Battery::display_state);
                 if battery::needs_redraw(prev_state, next_state) {
                     self.status.battery = now_battery;
-                    // `redraw_header` はヘッダー帯だけ塗り直すため、Mainでも
-                    // Calendarでも安全に呼べる。Calendar滞在中も電池表示が固まらない。
-                    if matches!(self.screen, Screen::Main | Screen::Calendar) {
-                        ui::redraw_header(
-                            &mut self.display,
-                            &with_toast(&self.status, self.toast_text.as_deref()),
-                        )?;
-                    }
+                    self.refresh_header()?;
                 }
             }
             // 毎秒この判定を回すことで5回=約5秒で確定する。読み取り失敗(None)の間は
@@ -496,6 +483,7 @@ impl<'d> App<'d> {
                 Err(e) => println!("sleep: backlight off failed: {e:?}"),
             },
             BacklightAction::Wake => {
+                self.draw_current_screen()?;
                 let brightness = self.shared.settings.brightness_percent();
                 match board::apply_brightness(axp, brightness)
                     .and_then(|()| board::set_backlight_on(axp, true))
@@ -507,14 +495,6 @@ impl<'d> App<'d> {
                         println!("sleep: backlight on (touch)");
                     }
                     Err(e) => println!("sleep: backlight on failed: {e:?}"),
-                }
-                // 復帰時の再描画(Issue #172)。消灯中は描画しないため、ここで現在の
-                // 画面を描き直して時計帯を最新の分へ戻す。`screen` は変えず、
-                // 確認画面を開いたまま消灯した場合も復帰後に確認画面を維持する。
-                if let Screen::Confirm(action) = self.screen {
-                    ui::draw_confirm(&mut self.display, action)?;
-                } else {
-                    self.refresh_current_screen()?;
                 }
                 return Ok(LoopAction::Continue);
             }
@@ -726,14 +706,29 @@ impl<'d> App<'d> {
         )
     }
 
-    /// 現在の画面(Main/Calendar)を状態に合わせて描き直す。
-    /// Confirm画面は操作途中の表示を保つため描き直さない(消灯復帰など明示的な
-    /// 場面だけが `ui::draw_confirm` を呼ぶ)。
+    const fn status_visible(&self) -> bool {
+        self.backlight_on && matches!(self.screen, Screen::Main | Screen::Calendar)
+    }
+
+    fn refresh_header(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.status_visible() {
+            ui::redraw_header(&mut self.display, &self.status)?;
+        }
+        Ok(())
+    }
+
     fn refresh_current_screen(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.status_visible() {
+            self.draw_current_screen()?;
+        }
+        Ok(())
+    }
+
+    fn draw_current_screen(&mut self) -> Result<(), Box<dyn Error>> {
         match self.screen {
             Screen::Main => self.refresh_main(),
             Screen::Calendar => self.refresh_calendar(),
-            Screen::Confirm(_) => Ok(()),
+            Screen::Confirm(action) => ui::draw_confirm(&mut self.display, action),
         }
     }
 }

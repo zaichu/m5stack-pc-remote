@@ -141,10 +141,7 @@ where
     // VBUSではなく充電電流の向きを見る。満充電後もVBUSは残るため、
     // VBUS判定では「CHG」が消えなかった(Issue #153)。
     // USB給電はACINに来る。M-Bus給電はVBUSで確認する。
-    let (charging, powered) =
-        battery_read::power_flags(axp.get_charging().ok(), axp.get_acin_present().ok(), || {
-            axp.get_vbus_present().ok()
-        })?;
+    let (charging, powered) = battery_read::power_flags(axp.get_power_status().ok()?);
     Some(Battery {
         percent: battery::battery_percent(volts, powered, charging),
         charging,

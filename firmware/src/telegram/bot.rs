@@ -1023,6 +1023,7 @@ impl Client {
         };
 
         let parsed: Value = serde_json::from_slice(&body)?;
+        drop(body);
         // `result` が配列でない応答(APIエラー本文など)を空扱いで握り潰すと、
         // 異常に気づけないまま無言で回り続ける。エラーにしてbackoffへ回す。
         let Some(results) = parsed["result"].as_array() else {
