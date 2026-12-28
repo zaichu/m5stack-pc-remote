@@ -122,7 +122,11 @@ impl Permitted<'_> {
 
     pub fn command(self, action: PowerAction) -> CommandOutcome {
         let address = self.power.settings.pc_ip_address();
-        let outcome = bridge_client::send_command(action, &self.power.config, &address);
+        self.command_at(action, &address)
+    }
+
+    pub fn command_at(self, action: PowerAction, address: &str) -> CommandOutcome {
+        let outcome = bridge_client::send_command(action, &self.power.config, address);
         if action == PowerAction::Sleep && matches!(outcome, CommandOutcome::Accepted) {
             self.power.monitor().record_sleep();
         }
