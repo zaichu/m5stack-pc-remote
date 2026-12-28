@@ -8,7 +8,7 @@ use std::error::Error;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use embedded_svc::http::Method;
-use embedded_svc::http::client::Client as HttpClient;
+use embedded_svc::http::client::{Client as HttpClient, Response};
 use esp_idf_svc::http::client::{Configuration as HttpConfiguration, EspHttpConnection};
 use esp_idf_svc::io::Write;
 
@@ -21,10 +21,22 @@ const BODY: &str = r#"{"confirm":true}"#;
 /// `net::STATUS_PROBE_TIMEOUT` で、値は参照で共有する。
 pub const BRIDGE_STATUS_TIMEOUT: Duration = crate::net::STATUS_PROBE_TIMEOUT;
 
-/// bridgeの `GET /status` 応答の受け入れ上限。固定値の小さなJSON(100B未満)の
-/// ため十分に余裕がある。ESP32のヒープ保護のため、超過分は読まずに失敗扱いに
-/// する(`ota.rs` の `MANIFEST_MAX_BYTES` と同じ考え方)。
-pub const BRIDGE_STATUS_MAX_BYTES: usize = 1024;
+const BRIDGE_RESPONSE_MAX_BYTES: usize = 1024;
+
+fn read_body(mut response: Response<&mut EspHttpConnection>) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        let read = response.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(body);
+        }
+        if body.len() + read > BRIDGE_RESPONSE_MAX_BYTES {
+            return Err("bridge response too large".into());
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+}
 
 /// 電源操作の識別子はwire protocolの一部なので `wake-check` が正本。
 /// firmware側は再エクスポートして使う。
@@ -63,6 +75,13 @@ impl PowerActionLabel for PowerAction {
 /// ここ1箇所で組み立てる(両箇所にコピーしない)。
 pub fn accepted_text(action: PowerAction) -> String {
     format!("{}を受け付けました。", action.subject_label_ja())
+}
+
+pub fn dry_run_text(action: PowerAction) -> String {
+    format!(
+        "テストモードのため、{}は実行していません。",
+        action.subject_label_ja()
+    )
 }
 
 /// 電源操作の結果文(bridgeが非2xxで拒否)。`accepted_text` と同じく共通化する。
@@ -121,11 +140,12 @@ pub(crate) fn request_signature(
 
 pub enum CommandOutcome {
     Accepted,
+    DryRun,
     Rejected(u16),
     Failed(Box<dyn Error>),
 }
 
-/// 署名済みの電源操作を送り、2xxだけを受理扱いにする。
+/// 署名済みの電源操作を送り、2xxかつ通常モードの応答だけを受理扱いにする。
 ///
 /// `pc_ip_address` はTelegram経由で実行時に変更できるため、`AppConfig` ではなく
 /// 呼び出し側(`settings::RuntimeSettings`)から都度渡してもらう。
@@ -134,18 +154,14 @@ pub fn send_command(
     config: &AppConfig,
     pc_ip_address: &str,
 ) -> CommandOutcome {
-    match post_command(action, config, pc_ip_address) {
-        Ok(code) if online_state::bridge_response_accepted(code) => CommandOutcome::Accepted,
-        Ok(code) => CommandOutcome::Rejected(code),
-        Err(e) => CommandOutcome::Failed(e),
-    }
+    post_command(action, config, pc_ip_address).unwrap_or_else(CommandOutcome::Failed)
 }
 
 fn post_command(
     action: PowerAction,
     config: &AppConfig,
     pc_ip_address: &str,
-) -> Result<u16, Box<dyn Error>> {
+) -> Result<CommandOutcome, Box<dyn Error>> {
     let path = action.path();
     let timestamp = unix_now()?;
     let request_nonce = nonce();
@@ -185,7 +201,14 @@ fn post_command(
     let status = response.status();
 
     println!("bridge {path} -> {status}");
-    Ok(status)
+    if !online_state::bridge_response_accepted(status) {
+        return Ok(CommandOutcome::Rejected(status));
+    }
+    if online_state::bridge_command_dry_run(&read_body(response)?)? {
+        Ok(CommandOutcome::DryRun)
+    } else {
+        Ok(CommandOutcome::Accepted)
+    }
 }
 
 /// bridgeの `GET /status` に接続し、操作サービスが応答しているかを返す(Issue #183)。
@@ -205,26 +228,12 @@ pub fn check_bridge_online(config: &AppConfig, pc_ip_address: &str) -> bool {
             ..Default::default()
         })?);
         let request = client.request(Method::Get, &url, &[])?;
-        let mut response = request.submit()?;
+        let response = request.submit()?;
         if !online_state::bridge_response_accepted(response.status()) {
             return Ok(false);
         }
 
-        // 上限を超える本文は読まずに失敗扱いにする(ESP32のヒープ保護。
-        // `ota.rs` の `MANIFEST_MAX_BYTES` と同じ考え方)。
-        let mut body = Vec::new();
-        let mut chunk = [0u8; 256];
-        loop {
-            let read = response.read(&mut chunk)?;
-            if read == 0 {
-                break;
-            }
-            if body.len() + read > BRIDGE_STATUS_MAX_BYTES {
-                return Ok(false);
-            }
-            body.extend_from_slice(&chunk[..read]);
-        }
-        Ok(online_state::bridge_status_online(&body))
+        Ok(online_state::bridge_status_online(&read_body(response)?))
     })();
 
     match result {

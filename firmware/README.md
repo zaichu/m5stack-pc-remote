@@ -72,7 +72,8 @@ firmware側に残す。消灯中・Calendar以外の画面では日付更新判�
 連続したときだけ通知する。起動成功通知で既済のときは何もせず、スリープ指示後の
 オフは通知せずオフとして既済に進める。
 
-Wi-Fi が切れたときや通信経路にエラーが出たときは、通常通知の基準と連続回数を
+Wi-Fi が切れたときや通信経路にエラーが出たときは、本体とTelegramでPCの状態を
+不明とし、電源操作ボタンを表示しない。通常通知の基準と連続回数を
 リセットする。復旧後の最初の観測は新しい基準にする。Wi-Fi 接続中の TCP 接続成功と
 接続拒否はオン、タイムアウトと対象ホストへの到達不能はオフとして扱う。
 起動指示に対する結果通知は引き続き別に監視する。
@@ -323,7 +324,7 @@ espflash reset --port /dev/ttyUSB0
 Phase 1相当(Wi-Fi / WOL / STATUS / タッチUI)に加え、既存C++実装の設計を移植した
 以下を実装済み:
 
-- **REBOOT / SHUTDOWN / SLEEP**(`src/bridge_client.rs`): m5stack-pc-bridgeへのHMAC-SHA256署名付きPOST（wire protocol は `shared/pc-remote-signing/src/lib.rs` を正本とする）。本文 `{"confirm":true}` 必須をC++版と揃えてある。NTP未同期のクロックでは送信前に弾く。SLEEPのbridge側200応答は実行成功ではなく受理(実行開始)の意味で、実行の成否は応答に含められない。受理後はオフになるのを待ってから、オンに戻るまで「PCが停止しました。」の通知を抑止する。
+- **REBOOT / SHUTDOWN / SLEEP**(`src/bridge_client.rs`): m5stack-pc-bridgeへのHMAC-SHA256署名付きPOST（wire protocol は `shared/pc-remote-signing/src/lib.rs` を正本とする）。本文 `{"confirm":true}` 必須をC++版と揃えてある。NTP未同期のクロックでは送信前に弾く。2xx応答で `dry_run=true` のときは本体とTelegramに未実行と表示し、停止通知を抑止しない。`dry_run=false` でSLEEPを受理したときだけ、オフになるのを待ってから、オンに戻るまで「PCが停止しました。」の通知を抑止する。実行の成否は応答に含められない。
   画面上はPCがオンのときだけボタンが出て、確認画面(CANCEL/OK)を必ず経由する。SLEEPはTelegramのみで、本体ボタンは出さない。
 - **Telegram連携**(`src/telegram.rs`): Bot APIへのアウトバウンドHTTPS long polling。
   `/status` `/wake` `/reboot` `/shutdown` `/sleep` `/update` `/confirm_reboot <nonce>`

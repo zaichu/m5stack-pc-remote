@@ -1,5 +1,9 @@
-pub const fn pc_online_label_ja(online: bool) -> &'static str {
-    if online { "オン" } else { "オフ" }
+pub const fn pc_online_label_ja(online: Option<bool>) -> &'static str {
+    match online {
+        Some(true) => "オン",
+        Some(false) => "オフ",
+        None => "不明",
+    }
 }
 
 pub const fn pc_state_notification_ja(online: bool) -> &'static str {
@@ -10,8 +14,12 @@ pub const fn pc_state_notification_ja(online: bool) -> &'static str {
     }
 }
 
-pub const fn pc_online_label_ascii(online: bool) -> &'static str {
-    if online { "ONLINE" } else { "OFFLINE" }
+pub const fn pc_online_label_ascii(online: Option<bool>) -> &'static str {
+    match online {
+        Some(true) => "ONLINE",
+        Some(false) => "OFFLINE",
+        None => "UNKNOWN",
+    }
 }
 
 #[cfg(test)]
@@ -19,10 +27,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn online_and_offline_map_to_different_non_empty_labels() {
-        assert_ne!(pc_online_label_ja(true), pc_online_label_ja(false));
-        assert_ne!(pc_online_label_ja(true), "");
-        assert_ne!(pc_online_label_ja(false), "");
+    fn all_three_states_have_distinct_labels() {
+        for label in [pc_online_label_ja, pc_online_label_ascii] {
+            for state in [None, Some(true), Some(false)] {
+                assert_ne!(label(state), "");
+            }
+            assert_ne!(label(Some(true)), label(Some(false)));
+            assert_ne!(label(None), label(Some(true)));
+            assert_ne!(label(None), label(Some(false)));
+        }
+        for state in [None, Some(true), Some(false)] {
+            assert!(pc_online_label_ascii(state).is_ascii());
+        }
     }
 
     #[test]
@@ -31,12 +47,5 @@ mod tests {
             pc_state_notification_ja(true),
             pc_state_notification_ja(false)
         );
-    }
-
-    #[test]
-    fn ascii_labels_are_ascii_and_differ() {
-        assert!(pc_online_label_ascii(true).is_ascii());
-        assert!(pc_online_label_ascii(false).is_ascii());
-        assert_ne!(pc_online_label_ascii(true), pc_online_label_ascii(false));
     }
 }

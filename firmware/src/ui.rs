@@ -122,7 +122,7 @@ pub const CALENDAR_BACK_BUTTON: Button = Button {
 
 pub struct Status<'a> {
     pub wifi_connected: bool,
-    pub pc_online: bool,
+    pub pc_online: Option<bool>,
     pub telegram: TelegramState,
     /// Telegramの /lock で操作が禁止されている状態。
     pub locked: bool,
@@ -237,10 +237,10 @@ fn draw_status_card(
     display: &mut Core2Display<'_>,
     status: &Status<'_>,
 ) -> Result<(), Box<dyn Error>> {
-    let accent = if status.pc_online {
-        palette::OK
-    } else {
-        palette::NG
+    let accent = match status.pc_online {
+        Some(true) => palette::OK,
+        Some(false) => palette::NG,
+        None => palette::WARN,
     };
 
     RoundedRectangle::with_equal_corners(
@@ -582,9 +582,12 @@ fn draw_power_buttons(
     display: &mut Core2Display<'_>,
     status: &Status<'_>,
 ) -> Result<(), Box<dyn Error>> {
+    let Some(online) = status.pc_online else {
+        return Ok(());
+    };
     let enabled = !status.locked;
     WAKE_BUTTON.draw(display, "WAKE", palette::ACCENT, enabled)?;
-    if status.pc_online {
+    if online {
         REBOOT_BUTTON.draw(display, "REBOOT", palette::WARN, enabled)?;
         SHUTDOWN_BUTTON.draw(display, "SHUTDOWN", palette::DANGER, enabled)?;
     }

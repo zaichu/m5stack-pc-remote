@@ -149,7 +149,7 @@ impl<'d> App<'d> {
             display,
             status: Status {
                 wifi_connected: false,
-                pc_online: false,
+                pc_online: None,
                 telegram: TelegramState::Disabled,
                 locked: false,
                 battery: None,
@@ -226,8 +226,7 @@ impl<'d> App<'d> {
         if self.wifi_check_at.elapsed() >= WIFI_RECONNECT_INTERVAL {
             if let Some(w) = wifi.as_mut() {
                 if !w.is_up() {
-                    // 同じ周期内に再接続できると表示用の接続フラグは変わらない。
-                    self.shared.power.network_lost();
+                    self.wifi_lost()?;
                     println!("Wi-Fi down; reconnecting");
                     match w.reconnect() {
                         Ok(()) => println!("Wi-Fi reconnected"),
@@ -255,9 +254,8 @@ impl<'d> App<'d> {
             let now_connected = wifi.as_ref().is_some_and(net::Wifi::is_up);
             if now_connected != self.status.wifi_connected {
                 self.status.wifi_connected = now_connected;
-                if !self.status.wifi_connected {
-                    self.shared.power.network_lost();
-                    self.status.pc_online = false;
+                if !now_connected {
+                    self.set_pc_unknown();
                 }
                 // Calendar滞在中もヘッダー(Wi-Fiランプ等)が破綻しないよう追随する。
                 self.refresh_current_screen()?;
@@ -329,6 +327,23 @@ impl<'d> App<'d> {
         Ok(())
     }
 
+    fn set_pc_unknown(&mut self) {
+        self.shared.power.network_lost();
+        self.status.pc_online = None;
+        if matches!(self.screen, Screen::Confirm { .. }) {
+            self.screen = Screen::Main;
+        }
+    }
+
+    fn wifi_lost(&mut self) -> Result<(), Box<dyn Error>> {
+        self.set_pc_unknown();
+        if self.status.wifi_connected {
+            self.status.wifi_connected = false;
+            self.refresh_current_screen()?;
+        }
+        Ok(())
+    }
+
     fn poll_pc_status(
         &mut self,
         wifi: Option<&net::Wifi>,
@@ -338,8 +353,7 @@ impl<'d> App<'d> {
         if self.status.wifi_connected && self.status_at.elapsed() >= STATUS_INTERVAL {
             self.status_at = Instant::now();
             let Some(wifi) = wifi.filter(|w| w.is_up()) else {
-                self.shared.power.network_lost();
-                return Ok(());
+                return self.wifi_lost();
             };
             let previous_online = self.status.pc_online;
             let addr_text = self.shared.settings.pc_status_addr();
@@ -361,17 +375,13 @@ impl<'d> App<'d> {
             let observed =
                 net::check_pc_online_cached(&self.status_targets, net::STATUS_PROBE_TIMEOUT);
             if !wifi.is_up() {
-                self.shared.power.network_lost();
-                return Ok(());
+                return self.wifi_lost();
             }
             if let Some(now_online) = observed {
-                if now_online != previous_online {
-                    self.status.pc_online = now_online;
-                    println!("PC status changed: online={now_online}");
-                }
+                self.status.pc_online = observed;
                 self.notify_pc_state(now_online, notifier);
             } else {
-                self.shared.power.network_lost();
+                self.set_pc_unknown();
             }
 
             // 表示内容が変わったときだけ描き直す。`draw_main`は全画面消去から
@@ -381,6 +391,7 @@ impl<'d> App<'d> {
             // Calendar滞在中もPC状態の変化に追随し、REBOOT/SHUTDOWNの
             // 表示条件をMainと一致させる。
             if self.status.pc_online != previous_online {
+                println!("PC status changed: online={observed:?}");
                 self.refresh_current_screen()?;
             }
 
@@ -506,11 +517,11 @@ impl<'d> App<'d> {
             return Ok(LoopAction::Proceed);
         };
         // CANCELはロック中も通し、確認画面から戻れるようにする。
-        if self.screen.power_button_tapped(x, y) {
+        if let Some(pc_online) = self.status.pc_online
+            && self.screen.power_button_tapped(x, y)
+        {
             let power = Arc::clone(&self.shared.power);
-            let source = Source::Panel {
-                pc_online: self.status.pc_online,
-            };
+            let source = Source::Panel { pc_online };
             return match power.execute(source, |permit| {
                 self.handle_power_tap(permit, x, y, notifier)
             }) {
@@ -573,7 +584,7 @@ impl<'d> App<'d> {
             notify_panel_action(notifier, report);
             self.show_toast(toast.to_string());
             self.refresh_current_screen()?;
-        } else if self.status.pc_online
+        } else if self.status.pc_online == Some(true)
             && let Some(action) = touch::confirmation_action(x, y)
         {
             self.screen = Screen::Confirm {
@@ -599,6 +610,10 @@ impl<'d> App<'d> {
             CommandOutcome::Accepted => (
                 "Command accepted".to_string(),
                 bridge_client::accepted_text(action),
+            ),
+            CommandOutcome::DryRun => (
+                "Test mode - no action".to_string(),
+                bridge_client::dry_run_text(action),
             ),
             CommandOutcome::Rejected(code) => (
                 format!("Command rejected ({code})"),

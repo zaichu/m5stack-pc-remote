@@ -110,13 +110,15 @@ impl Permitted<'_> {
         }
         println!("WOL sent");
         let online = match self.status {
-            WakeStatus::Displayed(online) => online,
+            WakeStatus::Displayed(online) => Some(online),
             WakeStatus::Probe(guard) => {
                 drop(guard);
                 net::check_pc_online(&power.settings.pc_status_addr(), net::STATUS_PROBE_TIMEOUT)
             }
         };
-        power.monitor().record_wake(online, Instant::now());
+        if let Some(online) = online {
+            power.monitor().record_wake(online, Instant::now());
+        }
         true
     }
 
