@@ -9,12 +9,15 @@ use embedded_graphics::mono_font::ascii::{FONT_6X10, FONT_8X13_BOLD, FONT_10X20}
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
 use embedded_graphics::primitives::{
-    Circle, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle,
+    Circle, PrimitiveStyle, PrimitiveStyleBuilder, Rectangle, RoundedRectangle, StrokeAlignment,
 };
 use embedded_graphics::text::{Alignment, Text};
 
 use crate::board::{Battery, Core2Display, DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use crate::bridge_client::PowerAction;
+use crate::touch::{
+    BANNER_HEIGHT, Button, CANCEL_BUTTON, OK_BUTTON, REBOOT_BUTTON, SHUTDOWN_BUTTON, WAKE_BUTTON,
+};
 pub use calendar_update::CalendarDay;
 
 /// 配色。1箇所にまとめて画面全体のトーンを揃える。
@@ -39,26 +42,8 @@ mod palette {
 }
 
 const HEADER_HEIGHT: u32 = 26;
-const BANNER_HEIGHT: u32 = 20;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Button {
-    pub x: i32,
-    pub y: i32,
-    pub w: u32,
-    pub h: u32,
-}
 
 impl Button {
-    /// 当たり判定。右端・下端は含めない(`Rectangle::new` と同じ上限排他。
-    /// `<=` にすると描画より1px広くなる)。
-    pub const fn contains(&self, x: i32, y: i32) -> bool {
-        x >= self.x
-            && x < self.x + self.w.cast_signed()
-            && y >= self.y
-            && y < self.y + self.h.cast_signed()
-    }
-
     fn draw(
         &self,
         display: &mut Core2Display<'_>,
@@ -81,6 +66,10 @@ impl Button {
                 .fill_color(fill)
                 .stroke_color(border)
                 .stroke_width(2)
+                .stroke_alignment(match *self {
+                    WAKE_BUTTON | REBOOT_BUTTON | SHUTDOWN_BUTTON => StrokeAlignment::Inside,
+                    _ => StrokeAlignment::Center,
+                })
                 .build(),
         )
         .draw(display)
@@ -113,26 +102,6 @@ fn draw_failed<E: std::fmt::Debug>(e: E) -> String {
     format!("draw failed: {e:?}")
 }
 
-// メイン画面のボタン。画面下の物理ボタン帯もタッチ座標として報告される。
-pub const WAKE_BUTTON: Button = Button {
-    x: 10,
-    y: 180,
-    w: 95,
-    h: 48,
-};
-pub const REBOOT_BUTTON: Button = Button {
-    x: 112,
-    y: 180,
-    w: 95,
-    h: 48,
-};
-pub const SHUTDOWN_BUTTON: Button = Button {
-    x: 214,
-    y: 180,
-    w: 95,
-    h: 48,
-};
-
 /// 時計帯タップでCalendar画面へ遷移する領域(Issue #173)。電源ボタン行(y=180..)
 /// との間に不感帯(y=170..180)を確保する。
 pub const CLOCK_TAP_ZONE: Button = Button {
@@ -149,19 +118,6 @@ pub const CALENDAR_BACK_BUTTON: Button = Button {
     y: 150,
     w: 130,
     h: 26,
-};
-
-pub const CANCEL_BUTTON: Button = Button {
-    x: 20,
-    y: 150,
-    w: 130,
-    h: 60,
-};
-pub const OK_BUTTON: Button = Button {
-    x: 170,
-    y: 150,
-    w: 130,
-    h: 60,
 };
 
 pub struct Status<'a> {
@@ -516,7 +472,6 @@ const fn calendar_cell_center_x(col: i32) -> i32 {
 }
 
 /// Calendar画面の描画。ヘッダー・電源ボタン行・トースト・ロック表示はMainと同じ扱い。
-/// BACKは `CALENDAR_BACK_BUTTON`(`CANCEL_BUTTON` は電源ボタン行と重なるため使わない)。
 pub fn draw_calendar(
     display: &mut Core2Display<'_>,
     status: &Status<'_>,
@@ -715,15 +670,6 @@ pub fn draw_confirm(
         title,
         Point::new(i32::from(DISPLAY_WIDTH) / 2, 82),
         MonoTextStyle::new(&FONT_10X20, palette::TEXT),
-        Alignment::Center,
-    )
-    .draw(display)
-    .map_err(draw_failed)?;
-
-    Text::with_alignment(
-        "OK sends a signed command",
-        Point::new(i32::from(DISPLAY_WIDTH) / 2, 108),
-        MonoTextStyle::new(&FONT_6X10, palette::TEXT_DIM),
         Alignment::Center,
     )
     .draw(display)

@@ -10,6 +10,7 @@ mod power;
 mod settings;
 mod telegram;
 mod telegram_root_ca;
+mod touch;
 mod ui;
 
 /// Git管理外の `config.toml` からビルド時に生成する設定。secretをRustソースへ
@@ -38,6 +39,7 @@ use notify_stable::StableNotify;
 use online_services::OnlineServices;
 use power::{Denied, Permitted, PowerController, Source};
 use settings::RuntimeSettings;
+use touch::Screen;
 use ui::{Status, TelegramState};
 
 const STATUS_INTERVAL: Duration = battery_read::FULL_READ_INTERVAL;
@@ -52,13 +54,6 @@ const TOUCH_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 type Axp<'a, 'd> = axp192::Axp192<RefCellDevice<'a, I2cDriver<'d>>>;
 type Touch<'a, 'd> = ft6x36::Ft6x36<RefCellDevice<'a, I2cDriver<'d>>>;
-
-/// タッチUIの現在画面。
-enum Screen {
-    Main,
-    Calendar,
-    Confirm(PowerAction),
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoopAction {
@@ -510,19 +505,8 @@ impl<'d> App<'d> {
         let Some((x, y)) = touch_point else {
             return Ok(LoopAction::Proceed);
         };
-        // 判定対象は今表示している画面のボタンだけにする。全画面分を見ると
-        // Main画面の空白(OK_BUTTONの領域)をタップしただけでトーストが出る。
-        // CANCELは電源操作ではないため
-        // ロック中でも通す(でないと確認画面から戻れない)。
-        let power_button_tapped = match self.screen {
-            Screen::Main | Screen::Calendar => {
-                ui::WAKE_BUTTON.contains(x, y)
-                    || ui::REBOOT_BUTTON.contains(x, y)
-                    || ui::SHUTDOWN_BUTTON.contains(x, y)
-            }
-            Screen::Confirm(_) => ui::OK_BUTTON.contains(x, y),
-        };
-        if power_button_tapped {
+        // CANCELはロック中も通し、確認画面から戻れるようにする。
+        if self.screen.power_button_tapped(x, y) {
             let power = Arc::clone(&self.shared.power);
             let source = Source::Panel {
                 pc_online: self.status.pc_online,
@@ -536,8 +520,8 @@ impl<'d> App<'d> {
             };
         }
 
-        if let Screen::Confirm(action) = self.screen {
-            if ui::CANCEL_BUTTON.contains(x, y) {
+        if let Screen::Confirm { action, .. } = self.screen {
+            if touch::CANCEL_BUTTON.contains(x, y) {
                 println!("{} cancelled", action.slug());
                 self.screen = Screen::Main;
                 self.toast_text = None;
@@ -570,10 +554,14 @@ impl<'d> App<'d> {
         y: i32,
         notifier: Option<&telegram::Notifier>,
     ) -> Result<LoopAction, Box<dyn Error>> {
-        if let Screen::Confirm(action) = self.screen {
-            return self.send_confirmed(permit, action, notifier);
+        if matches!(self.screen, Screen::Confirm { .. }) {
+            let current = self.shared.settings.pc_ip_address();
+            let Some((action, address)) = self.screen.take_confirmed(&current) else {
+                return self.reject_power("PC changed - check again");
+            };
+            return self.send_confirmed(permit, action, &address, notifier);
         }
-        if ui::WAKE_BUTTON.contains(x, y) {
+        if touch::WAKE_BUTTON.contains(x, y) {
             println!("WAKE tapped at x={x} y={y}");
             self.show_toast(toast_expiry::SENDING_TEXT.to_string());
             self.refresh_current_screen()?;
@@ -585,12 +573,14 @@ impl<'d> App<'d> {
             notify_panel_action(notifier, report);
             self.show_toast(toast.to_string());
             self.refresh_current_screen()?;
-        } else if self.status.pc_online && ui::REBOOT_BUTTON.contains(x, y) {
-            self.screen = Screen::Confirm(PowerAction::Reboot);
-            ui::draw_confirm(&mut self.display, PowerAction::Reboot)?;
-        } else if self.status.pc_online && ui::SHUTDOWN_BUTTON.contains(x, y) {
-            self.screen = Screen::Confirm(PowerAction::Shutdown);
-            ui::draw_confirm(&mut self.display, PowerAction::Shutdown)?;
+        } else if self.status.pc_online
+            && let Some(action) = touch::confirmation_action(x, y)
+        {
+            self.screen = Screen::Confirm {
+                action,
+                address: self.shared.settings.pc_ip_address(),
+            };
+            ui::draw_confirm(&mut self.display, action)?;
         }
         Ok(LoopAction::Proceed)
     }
@@ -599,13 +589,13 @@ impl<'d> App<'d> {
         &mut self,
         permit: Permitted<'_>,
         action: PowerAction,
+        address: &str,
         notifier: Option<&telegram::Notifier>,
     ) -> Result<LoopAction, Box<dyn Error>> {
         println!("{} confirmed", action.slug());
-        self.screen = Screen::Main;
         self.show_toast(toast_expiry::SENDING_TEXT.to_string());
         self.refresh_main()?;
-        let (toast, report) = match permit.command(action) {
+        let (toast, report) = match permit.command_at(action, address) {
             CommandOutcome::Accepted => (
                 "Command accepted".to_string(),
                 bridge_client::accepted_text(action),
@@ -627,7 +617,6 @@ impl<'d> App<'d> {
         };
         notify_panel_action(notifier, &report);
         self.show_toast(toast);
-        self.screen = Screen::Main;
         self.refresh_main()?;
         Ok(LoopAction::Proceed)
     }
@@ -728,7 +717,7 @@ impl<'d> App<'d> {
         match self.screen {
             Screen::Main => self.refresh_main(),
             Screen::Calendar => self.refresh_calendar(),
-            Screen::Confirm(action) => ui::draw_confirm(&mut self.display, action),
+            Screen::Confirm { action, .. } => ui::draw_confirm(&mut self.display, action),
         }
     }
 }

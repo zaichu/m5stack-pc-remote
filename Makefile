@@ -1,4 +1,4 @@
-.PHONY: install install-hooks fmt fmt-check clippy test test-telegram-confirmation test-alexa-ws pytest-scripts print-shared-crates print-workspaces crate-list-check firmware-version-check agent-windows-build agent-check \
+.PHONY: install install-hooks fmt fmt-check clippy test test-telegram-confirmation test-alexa-ws test-touch pytest-scripts print-shared-crates print-workspaces crate-list-check firmware-version-check agent-windows-build agent-check \
 	firmware-build firmware-rust-src-fix firmware-nvs-image firmware-package ota-readiness-check \
 	config-key-check agent-roles-check docs-consistency-check pr-issue-link-check secret-path-check secret-scan shell-syntax-check diff-check check git-pre-commit git-pre-push
 
@@ -40,7 +40,7 @@ clippy:
 		cargo clippy --manifest-path shared/$$c/Cargo.toml --all-targets -- -D warnings || exit 1; \
 	done
 
-test: test-telegram-confirmation test-alexa-ws
+test: test-telegram-confirmation test-alexa-ws test-touch
 	cargo test --manifest-path m5stack-pc-bridge/Cargo.toml
 	cargo test --manifest-path cloudflare-worker/Cargo.toml
 	# shared/*はfirmwareとbridgeが参照するpath依存crateで、bridge側の
@@ -48,6 +48,12 @@ test: test-telegram-confirmation test-alexa-ws
 	for c in $(SHARED_CRATES); do \
 		cargo test --manifest-path shared/$$c/Cargo.toml || exit 1; \
 	done
+
+test-touch:
+	@mkdir -p target
+	rustc --edition=2024 --crate-type lib --crate-name wake_check shared/wake-check/src/lib.rs -o target/libwake_check.rlib
+	rustc --edition=2024 --test firmware/src/touch.rs --extern wake_check=target/libwake_check.rlib -o target/touch-tests
+	./target/touch-tests
 
 test-alexa-ws:
 	@mkdir -p target
