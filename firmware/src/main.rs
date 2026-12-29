@@ -45,8 +45,7 @@ use ui::{Status, TelegramState};
 const STATUS_INTERVAL: Duration = battery_read::FULL_READ_INTERVAL;
 /// バッテリーIRQラッチの確認周期。USB抜き挿し・充電開始/完了はAXP192が
 /// ラッチするので、ここで気づけば最大約1秒で画面へ反映できる。
-/// フル読み出し(`read_battery`)はラッチ有りか10秒保険のときだけ行い、
-/// 普段は2レジスタ読みだけなのでI2C負荷は無視できる。
+/// 給電変化の確定待ち以外は、ラッチ有りか10秒の保険でフル読み出しする。
 const BATTERY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const WIFI_RECONNECT_INTERVAL: Duration = Duration::from_secs(15);
 /// タッチのポーリング間隔。取りこぼさない程度に短く、CPUを回しすぎない程度に長く。
@@ -112,11 +111,7 @@ struct App<'d> {
     battery_at: Instant,
     /// IRQラッチ確認の高速周期。フル読み出しの要否判定だけに使う。
     battery_fast_at: Instant,
-    /// Telegramへ通知済みの給電状態。PC状態通知と同じ考え方で、
-    /// 起動直後の最初の観測は通知せず基準値として取り込み、同じ観測が
-    /// `battery::POWER_NOTIFY_STABLE_POLLS` 回連続したときだけ通知する。
-    /// 判定はhostテスト済みの `battery::PowerNotify::poll` に寄せる。
-    power_notify: battery::PowerNotify,
+    power_monitor: battery_read::PowerMonitor,
     wifi_check_at: Instant,
     /// 直近にDCDC3へ反映した明るさ。`init_power` で起動時の保存値を反映済みのため
     /// 初期値は現在値にし、起動直後の余計なI2C書き込みをしない。
@@ -165,7 +160,7 @@ impl<'d> App<'d> {
             ota_validated: false,
             battery_at: now,
             battery_fast_at: now,
-            power_notify: battery::PowerNotify::new(),
+            power_monitor: battery_read::PowerMonitor::default(),
             wifi_check_at: now,
             backlight_on: true,
             last_touch_activity_at: now,
@@ -285,42 +280,34 @@ impl<'d> App<'d> {
         notifier: Option<&telegram::Notifier>,
     ) -> Result<(), Box<dyn Error>> {
         // Wi-Fi断中も電池表示を止めないため、PC状態の確認とは条件を分ける。
-        // 1秒ごとにIRQラッチだけ見て、立っていればすぐ読む。10秒の無条件読みは
-        // 取りこぼしの保険。量産Core2はIRQピンが未接続なのでISRは使えない。
+        // 量産Core2はIRQピンが未接続なのでISRは使えない。
         if self.battery_fast_at.elapsed() >= BATTERY_POLL_INTERVAL {
             self.battery_fast_at = Instant::now();
             // ラッチ読みに失敗したら安全側に倒して読む側にする。
             let pending = board::power_event_pending(&mut *i2c_bus.borrow_mut()).unwrap_or(true);
-            if battery_read::should_read(pending, self.battery_at.elapsed()) {
+            if self
+                .power_monitor
+                .should_read(pending, self.battery_at.elapsed())
+            {
                 self.battery_at = Instant::now();
                 let now_battery = board::read_battery(axp);
-                // ラッチが出っぱなしになると次の抜き挿しを見分けられないため、
-                // 読み出し後は必ずクリアする。失敗しても次の周期で再試行する。
-                if let Err(e) = board::clear_power_irq_status(&mut *i2c_bus.borrow_mut()) {
+                let next_state = now_battery.map(board::Battery::display_state);
+                let update = self.power_monitor.observe(next_state);
+                if update.clear_irq
+                    && let Err(e) = board::clear_power_irq_status(&mut *i2c_bus.borrow_mut())
+                {
                     println!("battery: failed to clear AXP192 IRQ status (will retry): {e:?}");
                 }
                 // pollingスレッドはI2Cを持たないため、読み取り結果の値を共有する。
                 // 変化の有無に関わらず毎回書く。1秒に1回のMutex獲得は無視できる。
                 *telegram::lock_battery(&self.shared.battery) = now_battery;
                 let prev_state = self.status.battery.map(board::Battery::display_state);
-                let next_state = now_battery.map(board::Battery::display_state);
                 if battery::needs_redraw(prev_state, next_state) {
                     self.status.battery = now_battery;
                     self.refresh_header()?;
                 }
-            }
-            // 毎秒この判定を回すことで5回=約5秒で確定する。読み取り失敗(None)の間は
-            // 判定を進めず、欠測そのものでは通知しない。
-            // 停電ではルーターも落ちるため、復帰後に「戻りました」だけ届くことがある。
-            if let Some(known) = self.status.battery {
-                let (next_power, should_notify) = self.power_notify.poll(known.powered);
-                self.power_notify = next_power;
-                if should_notify && let Some(notifier) = notifier {
-                    // 文言の正本は `battery::power_state_notification_ja`。
-                    notifier.notify(battery::power_state_notification_ja(
-                        known.powered,
-                        known.percent,
-                    ));
+                if let (Some(message), Some(notifier)) = (update.notification, notifier) {
+                    notifier.notify(message);
                 }
             }
         }
@@ -357,8 +344,11 @@ impl<'d> App<'d> {
             };
             let previous_online = self.status.pc_online;
             let addr_text = self.shared.settings.pc_status_addr();
-            if addr_text != self.status_target_text {
-                self.status_target_text = addr_text;
+            if self
+                .shared
+                .power
+                .update_status_target(&mut self.status_target_text, addr_text)
+            {
                 // 実行時の変更はIPv4検証済みのためparseのみ。DNSは引かない。
                 self.status_targets =
                     config_validation::parse_status_socket_addr(&self.status_target_text)
