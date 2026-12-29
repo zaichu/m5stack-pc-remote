@@ -2,10 +2,10 @@
 //! `firmware` はESP32専用でhostビルドできないため、判定だけを分離してhostで
 //! テストする(`shared/*` 共通の方針)。
 //!
-//! 1秒ごとのIRQラッチ確認でラッチが立っていればすぐ読み、立っていなければ
-//! 10秒の保険で読む。I2Cの読み出し・ラッチのクリア・描画・通知は呼び出し側
-//! (`firmware/src/main.rs`)に残し、ループの順序と周期は変えない。
+//! IRQラッチと給電変化の確定待ちを1秒ごとに確認し、平常時は10秒ごとに読む。
+//! I2C操作・描画・通知送信は呼び出し側で行う。
 
+use battery::{DisplayState, PowerNotify};
 use core::time::Duration;
 
 /// ラッチ無しでもフル読み出しを行う間隔。取りこぼしの保険。
@@ -17,6 +17,44 @@ pub const FULL_READ_INTERVAL: Duration = Duration::from_secs(10);
 /// - `elapsed_since_read` は前回のフル読み出しからの経過時間(単調時計由来)。
 pub fn should_read(pending: bool, elapsed_since_read: Duration) -> bool {
     pending || elapsed_since_read >= FULL_READ_INTERVAL
+}
+
+#[derive(Default)]
+pub struct PowerMonitor {
+    power: PowerNotify,
+    confirming: bool,
+}
+
+pub struct PowerUpdate {
+    pub clear_irq: bool,
+    pub notification: Option<String>,
+}
+
+impl PowerMonitor {
+    pub fn should_read(&self, pending: bool, elapsed: Duration) -> bool {
+        self.confirming || should_read(pending, elapsed)
+    }
+
+    pub fn observe(&mut self, reading: Option<DisplayState>) -> PowerUpdate {
+        let Some(sample) = reading else {
+            // 抜き挿しのラッチを既に消した後でも、確定待ちなら次の秒に再試行する。
+            self.power.streak = 0;
+            return PowerUpdate {
+                clear_irq: false,
+                notification: None,
+            };
+        };
+        let powered =
+            battery::classify(sample.charging, sample.powered) != battery::PowerState::OnBattery;
+        let (next, notify) = self.power.poll(powered);
+        self.power = next;
+        self.confirming = next.streak != 0;
+        PowerUpdate {
+            clear_irq: true,
+            notification: notify
+                .then(|| battery::power_state_notification_ja(powered, sample.percent)),
+        }
+    }
 }
 
 pub const fn power_flags(status: u8) -> (bool, bool) {

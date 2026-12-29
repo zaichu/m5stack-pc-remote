@@ -92,6 +92,29 @@ fn controller() -> PowerController {
 }
 
 #[test]
+fn a_new_target_starts_its_own_baseline_and_reports_later_changes_once() {
+    let power = controller();
+    let mut target = String::from("A");
+    let mut changes = Vec::new();
+    for (tick, online) in [
+        true, true, false, false, true, true, true, false, false, false,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let next = if tick < 2 { "A" } else { "B" };
+        assert_eq!(
+            power.update_status_target(&mut target, next.into()),
+            tick == 2
+        );
+        if power.observe(online).notify_change {
+            changes.push(((tick + 1) * 10, online));
+        }
+    }
+    assert_eq!(changes, [(60, true), (90, false)]);
+}
+
+#[test]
 fn wifi_loss_and_reconnect_do_not_report_stop_or_start() {
     let power = controller();
     let mut changes = Vec::new();

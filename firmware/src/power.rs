@@ -50,6 +50,15 @@ impl PowerController {
         self.monitor().reset_baseline();
     }
 
+    pub fn update_status_target(&self, current: &mut String, next: String) -> bool {
+        if *current == next {
+            return false;
+        }
+        self.monitor().reset_baseline();
+        *current = next;
+        true
+    }
+
     pub fn is_locked(&self) -> bool {
         self.operation.is_locked()
     }
