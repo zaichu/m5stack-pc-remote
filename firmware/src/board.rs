@@ -176,21 +176,17 @@ where
     Ok(())
 }
 
-/// IRQ状態ラッチをクリアする(write-1-to-clear)。有効化したビットだけを書き、
-/// 他用途のラッチは残す。クリアしないと次の抜き挿しを見分けられない。
-pub fn clear_power_irq_status<I2C, E>(i2c: &mut I2C) -> Result<(), E>
+pub fn clear_power_irq_status<I2C, E>(i2c: &mut I2C, seen: Option<[u8; 2]>) -> Result<(), E>
 where
     I2C: embedded_hal::i2c::I2c<Error = E>,
 {
-    for (reg, bits) in battery::power_irq::STATUS_CLEAR {
+    for (reg, bits) in battery::power_irq::clear_writes(seen) {
         i2c.write(AXP192_ADDRESS, &[reg, bits])?;
     }
     Ok(())
 }
 
-/// IRQラッチに未処理イベントがあるか。ラッチはエッジを記憶するため短い抜き挿しも残る。
-/// I2Cが応答しない場合はErr(呼び出し側は安全側へ倒す)。
-pub fn power_event_pending<I2C, E>(i2c: &mut I2C) -> Result<bool, E>
+pub fn power_irq_status<I2C, E>(i2c: &mut I2C) -> Result<[u8; 2], E>
 where
     I2C: embedded_hal::i2c::I2c<Error = E>,
 {
@@ -203,7 +199,7 @@ where
         battery::power_irq::STATUS_CLEAR,
         "status regs must match clear regs"
     );
-    Ok(battery::power_irq::is_pending(status44[0], status45[0]))
+    Ok([status44[0], status45[0]])
 }
 
 pub struct DisplayPins {

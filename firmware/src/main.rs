@@ -283,18 +283,17 @@ impl<'d> App<'d> {
         // 量産Core2はIRQピンが未接続なのでISRは使えない。
         if self.battery_fast_at.elapsed() >= BATTERY_POLL_INTERVAL {
             self.battery_fast_at = Instant::now();
-            // ラッチ読みに失敗したら安全側に倒して読む側にする。
-            let pending = board::power_event_pending(&mut *i2c_bus.borrow_mut()).unwrap_or(true);
+            let irq = board::power_irq_status(&mut *i2c_bus.borrow_mut()).ok();
             if self
                 .power_monitor
-                .should_read(pending, self.battery_at.elapsed())
+                .should_read(irq, self.battery_at.elapsed())
             {
                 self.battery_at = Instant::now();
                 let now_battery = board::read_battery(axp);
                 let next_state = now_battery.map(board::Battery::display_state);
                 let update = self.power_monitor.observe(next_state);
                 if update.clear_irq
-                    && let Err(e) = board::clear_power_irq_status(&mut *i2c_bus.borrow_mut())
+                    && let Err(e) = board::clear_power_irq_status(&mut *i2c_bus.borrow_mut(), irq)
                 {
                     println!("battery: failed to clear AXP192 IRQ status (will retry): {e:?}");
                 }
