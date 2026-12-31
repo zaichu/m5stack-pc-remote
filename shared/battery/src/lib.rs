@@ -182,7 +182,7 @@ pub mod power_irq {
     /// 電池温度・PEK・過負荷などのビットは触らない。
     pub const ENABLE_UPDATES: [(u8, u8); 2] = [(0x40, 0x6C), (0x41, 0x0C)];
 
-    /// クリアする `(statusレジスタ, 1を書くビット)`。有効化と対になる
+    /// クリア可能な `(statusレジスタ, マスクビット)`。有効化と対になる
     /// (0x44↔0x40、0x45↔0x41)。無関係なビットへ1を書くと他用途のラッチを消すため
     /// 有効化したビットだけを書く。
     pub const STATUS_CLEAR: [(u8, u8); 2] = [(0x44, 0x6C), (0x45, 0x0C)];
@@ -195,6 +195,17 @@ pub mod power_irq {
     /// ラッチはエッジの記憶なので短い抜き挿しも残る。falseならI2Cを触らずに終えられる。
     pub const fn is_pending(status44: u8, status45: u8) -> bool {
         (status44 & STATUS_MASK[0].1) != 0 || (status45 & STATUS_MASK[1].1) != 0
+    }
+
+    /// 測定中に立った割り込みを残すため、測定前に読めたビットだけに1を書く。
+    pub fn clear_writes(seen: Option<[u8; 2]>) -> impl Iterator<Item = (u8, u8)> {
+        STATUS_CLEAR
+            .into_iter()
+            .zip(seen.unwrap_or_default())
+            .filter_map(|((reg, mask), bits)| {
+                let clear = bits & mask;
+                (clear != 0).then_some((reg, clear))
+            })
     }
 }
 

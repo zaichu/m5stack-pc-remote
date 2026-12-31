@@ -1,6 +1,6 @@
 [package]
 name = "m5remote-rust"
-version = "0.19.23"
+version = "0.19.24"
 edition = "2024"
 rust-version = "1.100"
 resolver = "2"

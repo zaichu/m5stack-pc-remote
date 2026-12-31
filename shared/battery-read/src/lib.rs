@@ -31,7 +31,9 @@ pub struct PowerUpdate {
 }
 
 impl PowerMonitor {
-    pub fn should_read(&self, pending: bool, elapsed: Duration) -> bool {
+    pub fn should_read(&self, irq: Option<[u8; 2]>, elapsed: Duration) -> bool {
+        let pending = irq
+            .is_none_or(|[status44, status45]| battery::power_irq::is_pending(status44, status45));
         self.confirming || should_read(pending, elapsed)
     }
 
