@@ -34,12 +34,7 @@ pub async fn deliver_alexa_once<E>(
 }
 
 pub fn not_connected_speech() -> AlexaSpeech {
-    AlexaSpeech {
-        text: NOT_CONNECTED_TEXT.to_string(),
-        reprompt: None,
-        pending: None,
-        end_session: true,
-    }
+    end_session(NOT_CONNECTED_TEXT)
 }
 
 pub fn decide_push_reply(
@@ -162,37 +157,21 @@ pub fn is_skill_allowed(request_application_id: Option<&str>, expected: &str) ->
 pub fn parse_alexa_request(body: &[u8]) -> Result<AlexaView, AlexaParseError> {
     let value: serde_json::Value =
         serde_json::from_slice(body).map_err(|_| AlexaParseError::InvalidJson)?;
-    let request_type = value
-        .pointer("/request/type")
-        .and_then(|entry| entry.as_str())
+    let text = |path: &str| value.pointer(path).and_then(serde_json::Value::as_str);
+    let request_type = text("/request/type")
+        .filter(|s| !s.is_empty())
         .ok_or(AlexaParseError::UnknownShape)?
         .to_string();
-    if request_type.is_empty() {
-        return Err(AlexaParseError::UnknownShape);
-    }
-    let request_id = value
-        .pointer("/request/requestId")
-        .and_then(serde_json::Value::as_str)
-        .filter(|id| !id.trim().is_empty())
+    let request_id = text("/request/requestId")
+        .filter(|s| !s.trim().is_empty())
         .ok_or(AlexaParseError::UnknownShape)?
         .to_string();
-    let timestamp = value
-        .pointer("/request/timestamp")
-        .and_then(|entry| entry.as_str())
+    let timestamp = text("/request/timestamp")
         .ok_or(AlexaParseError::UnknownShape)?
         .to_string();
-    let intent_name = value
-        .pointer("/request/intent/name")
-        .and_then(|entry| entry.as_str())
-        .map(str::to_string);
-    let session_pending = value
-        .pointer("/session/attributes/pending")
-        .and_then(|entry| entry.as_str())
-        .map(str::to_string);
-    let application_id = value
-        .pointer("/context/System/application/applicationId")
-        .and_then(|entry| entry.as_str())
-        .map(str::to_string);
+    let intent_name = text("/request/intent/name").map(str::to_string);
+    let session_pending = text("/session/attributes/pending").map(str::to_string);
+    let application_id = text("/context/System/application/applicationId").map(str::to_string);
     Ok(AlexaView {
         request_id,
         request_type,
@@ -234,40 +213,26 @@ pub fn plan_alexa(
     intent_name: Option<&str>,
     pending: Option<&str>,
 ) -> (Option<AlexaCommand>, AlexaSpeech) {
-    if request_type == "LaunchRequest" {
-        return (
+    let prompt = |text: &str| {
+        (
             None,
             AlexaSpeech {
-                text: "パソコンリモコンです。起動、シャットダウン、再起動ができます。".to_string(),
+                text: text.to_string(),
                 reprompt: Some("起動、シャットダウン、再起動のどれにしますか。".to_string()),
                 pending: None,
                 end_session: false,
             },
-        );
-    }
-    if request_type == "SessionEndedRequest" {
-        return (
-            None,
-            AlexaSpeech {
-                text: String::new(),
-                reprompt: None,
-                pending: None,
-                end_session: true,
-            },
-        );
-    }
-    if request_type != "IntentRequest" {
-        return (
-            None,
-            AlexaSpeech {
-                text: "すみません、聞き取れませんでした。".to_string(),
-                reprompt: Some("起動、シャットダウン、再起動のどれにしますか。".to_string()),
-                pending: None,
-                end_session: false,
-            },
-        );
-    }
-    match intent_name {
+        )
+    };
+    let intent = match request_type {
+        "LaunchRequest" => {
+            return prompt("パソコンリモコンです。起動、シャットダウン、再起動ができます。");
+        }
+        "SessionEndedRequest" => return (None, end_session("")),
+        "IntentRequest" => intent_name,
+        _ => None,
+    };
+    match intent {
         Some("WakeIntent") => (
             Some(AlexaCommand::Wake),
             end_session("パソコンの起動指示を送信しました。"),
@@ -300,28 +265,11 @@ pub fn plan_alexa(
             _ => (None, end_session("何も予約されていません。")),
         },
         Some("AMAZON.NoIntent") => (None, end_session("キャンセルしました。")),
-        Some("AMAZON.CancelIntent" | "AMAZON.StopIntent") => {
-            (None, end_session("わかりました。"))
-        }
-        Some("AMAZON.HelpIntent") => (
-            None,
-            AlexaSpeech {
-                text: "パソコンをつけて、消して、再起動して、と言ってください。消すときと再起動するときは確認します。"
-                    .to_string(),
-                reprompt: Some("起動、シャットダウン、再起動のどれにしますか。".to_string()),
-                pending: None,
-                end_session: false,
-            },
+        Some("AMAZON.CancelIntent" | "AMAZON.StopIntent") => (None, end_session("わかりました。")),
+        Some("AMAZON.HelpIntent") => prompt(
+            "パソコンをつけて、消して、再起動して、と言ってください。消すときと再起動するときは確認します。",
         ),
-        _ => (
-            None,
-            AlexaSpeech {
-                text: "すみません、聞き取れませんでした。".to_string(),
-                reprompt: Some("起動、シャットダウン、再起動のどれにしますか。".to_string()),
-                pending: None,
-                end_session: false,
-            },
-        ),
+        _ => prompt("すみません、聞き取れませんでした。"),
     }
 }
 

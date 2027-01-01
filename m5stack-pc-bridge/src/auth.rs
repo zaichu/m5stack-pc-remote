@@ -102,3 +102,77 @@ pub fn verify_request(
 
     Ok(())
 }
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::{NonceStore, OffsetDateTime};
+    use std::sync::Barrier;
+    use time::Duration;
+
+    const TTL: i64 = 60;
+
+    fn prefill(count: usize) -> (NonceStore, OffsetDateTime) {
+        let store = NonceStore::default();
+        let base = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        for i in 0..count {
+            assert!(store.insert_once(&i.to_string(), base.unix_timestamp(), base, TTL));
+        }
+        (store, base)
+    }
+
+    #[test]
+    fn full_store_rejects_until_expiry_then_accepts_more_entries() {
+        let (store, base) = prefill(NonceStore::MAX_ENTRIES);
+        assert!(!store.insert_once("full", base.unix_timestamp(), base, TTL));
+        let later = base + Duration::seconds(TTL + 1);
+        for nonce in ["first", "second"] {
+            assert!(store.insert_once(nonce, later.unix_timestamp(), later, TTL));
+        }
+    }
+
+    #[test]
+    fn mixed_capacity_recovery_keeps_unexpired() {
+        let (store, base) = prefill(NonceStore::MAX_ENTRIES - 1);
+        let mid = base + Duration::seconds(30);
+        assert!(store.insert_once("recent", mid.unix_timestamp(), mid, TTL));
+        assert!(!store.insert_once("full", mid.unix_timestamp(), mid, TTL));
+        let later = base + Duration::seconds(TTL + 1);
+        assert!(store.insert_once("new", later.unix_timestamp(), later, TTL));
+        assert!(!store.insert_once("recent", mid.unix_timestamp(), later, TTL));
+    }
+
+    #[test]
+    fn overfull_store_with_expired_entries_recovers() {
+        let (store, base) = prefill(NonceStore::MAX_ENTRIES);
+        // 並行挿入で上限を超え、100件ごとの掃除が走らない状態を再現する。
+        store.seen.insert("overflow".into(), base.unix_timestamp());
+        assert!(!store.insert_once("full", base.unix_timestamp(), base, TTL));
+        let later = base + Duration::seconds(TTL + 1);
+        assert!(store.insert_once("after-expiry", later.unix_timestamp(), later, TTL));
+    }
+
+    #[test]
+    fn concurrent_fill_recovers_after_expiry() {
+        const THREADS: usize = 8;
+        let (store, base) = prefill(NonceStore::MAX_ENTRIES - 1);
+        let barrier = Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let store = &store;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    for a in 0..20 {
+                        let nonce = format!("r-{t}-{a}");
+                        let _ = store.insert_once(&nonce, base.unix_timestamp(), base, TTL);
+                    }
+                });
+            }
+        });
+
+        assert!(store.seen.len() >= NonceStore::MAX_ENTRIES);
+        assert!(!store.insert_once("probe-full", base.unix_timestamp(), base, TTL));
+        let later = base + Duration::seconds(TTL + 1);
+        assert!(store.insert_once("after-expiry", later.unix_timestamp(), later, TTL));
+    }
+}
