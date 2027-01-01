@@ -28,43 +28,22 @@ impl StableChange {
         }
     }
 
-    pub const fn poll(self, observed: bool, threshold: u8) -> (Self, bool) {
-        match self.confirmed {
-            None => (
-                Self {
-                    confirmed: Some(observed),
-                    streak: self.streak,
-                },
-                false,
-            ),
-            Some(prev) if prev == observed => (
-                Self {
-                    confirmed: Some(prev),
-                    streak: 0,
-                },
-                false,
-            ),
-            Some(prev) => {
-                let streak = self.streak.saturating_add(1);
-                if streak >= threshold {
-                    (
-                        Self {
-                            confirmed: Some(observed),
-                            streak: 0,
-                        },
-                        true,
-                    )
-                } else {
-                    (
-                        Self {
-                            confirmed: Some(prev),
-                            streak,
-                        },
-                        false,
-                    )
-                }
-            }
+    pub const fn poll(mut self, observed: bool, threshold: u8) -> (Self, bool) {
+        let Some(previous) = self.confirmed else {
+            self.confirmed = Some(observed);
+            return (self, false);
+        };
+        if previous == observed {
+            self.streak = 0;
+            return (self, false);
         }
+        self.streak = self.streak.saturating_add(1);
+        if self.streak < threshold {
+            return (self, false);
+        }
+        self.confirmed = Some(observed);
+        self.streak = 0;
+        (self, true)
     }
 }
 

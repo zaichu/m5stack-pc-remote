@@ -25,7 +25,6 @@ use crate::{
         run_power_action,
     },
 };
-use wake_check::PowerAction as SharedPowerAction;
 
 /// `SetSuspendState` はスリープからの復帰まで戻らないため、`/sleep` は
 /// 受理応答(200)を先に返し、別スレッドで遅延実行する。firmware側の
@@ -45,8 +44,6 @@ pub struct AppState {
     power_lock: Arc<Mutex<()>>,
     /// 認証失敗アラートの送信先。config未設定なら None(通知しないだけ)。
     alert: Option<Arc<AlertNotifier>>,
-    /// テストで時刻を固定するためのクロック。
-    clock: Arc<dyn Fn() -> time::OffsetDateTime + Send + Sync>,
     /// firmware配信ファイルの配置。既定は実行ファイルと同じディレクトリ。
     firmware: FirmwarePaths,
 }
@@ -57,28 +54,6 @@ pub type PowerExecutor =
 
 fn default_power_executor() -> PowerExecutor {
     Arc::new(run_power_action)
-}
-
-#[derive(Clone)]
-struct RequestAuth {
-    auth_key: Arc<AuthConfig>,
-    nonces: Arc<NonceStore>,
-    clock: Arc<dyn Fn() -> time::OffsetDateTime + Send + Sync>,
-}
-
-impl AppState {
-    fn request_auth(&self) -> RequestAuth {
-        RequestAuth {
-            auth_key: Arc::clone(&self.auth),
-            nonces: Arc::clone(&self.nonces),
-            clock: Arc::clone(&self.clock),
-        }
-    }
-
-    // request_auth() と意図的に同じsecretを指す。
-    fn firmware_signing_key(&self) -> &[u8] {
-        &self.auth.secret
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -124,24 +99,24 @@ pub fn router_with_power(
         power,
         power_lock: Arc::default(),
         alert,
-        clock: Arc::new(time::OffsetDateTime::now_utc),
         firmware,
     };
 
     let mut router = Router::new()
-        .route("/status", get(status))
+        .route(pc_remote_signing::BRIDGE_STATUS_PATH, get(status))
         // firmware配信は読み取り専用(GETのみ)だがHMAC認証を要求する。
         // AGENTS.md「LAN内だからという理由で無認証APIを追加しない」に従う。
         // version列挙やバイナリ取得をLAN内任意端末へ開くと脆弱性探査の材料になる。
         // 電源操作の権限は渡さない(confirm不要・電源操作を実行しない)。
-        .route("/firmware/manifest", get(firmware_manifest))
-        .route("/firmware", get(firmware_binary));
-    for action in SharedPowerAction::ALL {
-        router = match action {
-            SharedPowerAction::Reboot => router.route(action.path(), post(reboot)),
-            SharedPowerAction::Shutdown => router.route(action.path(), post(shutdown)),
-            SharedPowerAction::Sleep => router.route(action.path(), post(sleep)),
-        };
+        .route(pc_remote_signing::MANIFEST_PATH, get(firmware_manifest))
+        .route(pc_remote_signing::FIRMWARE_PATH, get(firmware_binary));
+    for action in PowerAction::ALL {
+        router = router.route(
+            action.path(),
+            post(move |State(state), method, uri, headers, body| {
+                command(state, method, uri, headers, body, action)
+            }),
+        );
     }
     router.layer(DefaultBodyLimit::max(128)).with_state(state)
 }
@@ -182,7 +157,7 @@ async fn firmware_manifest(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(err) = verify_headers(&state.request_auth(), &method, &uri, &headers, b"") {
+    if let Err(err) = verify_headers(&state, &method, &uri, &headers, b"") {
         tracing::warn!("firmware manifest authentication failed: {err}");
         if let Some(alert) = state.alert.as_ref() {
             alert.record_auth_failure();
@@ -191,10 +166,8 @@ async fn firmware_manifest(
     }
 
     // 読み込みはblocking I/O(数MB級)のためblockingスレッドへ逃がす。
-    let outcome = tokio::task::spawn_blocking({
-        let state = state.clone();
-        let signing_key = state.firmware_signing_key().to_owned();
-        move || firmware::build_manifest(&state.firmware, &signing_key)
+    let outcome = tokio::task::spawn_blocking(move || {
+        firmware::build_manifest(&state.firmware, &state.auth.secret)
     })
     .await;
 
@@ -242,7 +215,7 @@ async fn firmware_binary(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(err) = verify_headers(&state.request_auth(), &method, &uri, &headers, b"") {
+    if let Err(err) = verify_headers(&state, &method, &uri, &headers, b"") {
         tracing::warn!("firmware download authentication failed: {err}");
         if let Some(alert) = state.alert.as_ref() {
             alert.record_auth_failure();
@@ -277,36 +250,6 @@ async fn firmware_binary(
     }
 }
 
-async fn reboot(
-    State(state): State<AppState>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    command(state, method, uri, headers, body, PowerAction::Reboot).await
-}
-
-async fn shutdown(
-    State(state): State<AppState>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    command(state, method, uri, headers, body, PowerAction::Shutdown).await
-}
-
-async fn sleep(
-    State(state): State<AppState>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    command(state, method, uri, headers, body, PowerAction::Sleep).await
-}
-
 /// `command`のblockingパートでの失敗。どちらも500を返すが、`Audit`は
 /// 電源操作を実行していないことを意味する。
 enum CommandFailure {
@@ -322,7 +265,7 @@ async fn command(
     body: Bytes,
     action: PowerAction,
 ) -> Response {
-    if let Err(err) = verify_headers(&state.request_auth(), &method, &uri, &headers, &body) {
+    if let Err(err) = verify_headers(&state, &method, &uri, &headers, &body) {
         tracing::warn!("power command authentication failed: {err}");
         if let Some(alert) = state.alert.as_ref() {
             alert.record_auth_failure();
@@ -478,28 +421,28 @@ async fn sleep_accepted(state: &AppState, guard: Option<OwnedMutexGuard<()>>) ->
 }
 
 fn verify_headers(
-    auth: &RequestAuth,
+    state: &AppState,
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<(), AuthError> {
-    let timestamp = header_str(headers, "x-timestamp")?
+    let timestamp = header_str(headers, pc_remote_signing::HEADER_TIMESTAMP)?
         .parse::<i64>()
         .map_err(|_| AuthError::MissingHeader)?;
-    let nonce = header_str(headers, "x-nonce")?;
-    let signature = header_str(headers, "x-signature")?;
+    let nonce = header_str(headers, pc_remote_signing::HEADER_NONCE)?;
+    let signature = header_str(headers, pc_remote_signing::HEADER_SIGNATURE)?;
 
     verify_request(
-        &auth.auth_key,
-        &auth.nonces,
+        &state.auth,
+        &state.nonces,
         method.as_str(),
         uri.path(),
         timestamp,
         nonce,
         body,
         signature,
-        (auth.clock)(),
+        time::OffsetDateTime::now_utc(),
     )
 }
 

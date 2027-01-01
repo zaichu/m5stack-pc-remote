@@ -6,7 +6,7 @@ use crate::{
     parse_leaf_pem, parse_put_body, parse_ws_query, plan_alexa, push_message,
     verify_alexa_signature, ws_authenticated, ws_auto_response,
 };
-use alexa_command::{AlexaCommand, PUT_PATH, WS_PATH};
+use alexa_command::{AlexaCommand, PUT_PATH, PendingCommand, WS_PATH};
 use std::future::{Future, ready};
 use worker::wasm_bindgen::JsValue;
 use worker::{
@@ -129,12 +129,11 @@ impl PushHub {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
             return Response::error("bad request", 400);
         };
-        let command = value
-            .get("command")
-            .and_then(|entry| entry.as_str())
-            .and_then(AlexaCommand::parse);
-        let created_at = value.get("created_at").and_then(serde_json::Value::as_i64);
-        let (Some(command), Some(created_at)) = (command, created_at) else {
+        let Some(PendingCommand {
+            command,
+            created_at,
+        }) = PendingCommand::from_value(&value)
+        else {
             return Response::error("bad request", 400);
         };
         let sockets = self.state.get_websockets();

@@ -1,4 +1,4 @@
-//! M5Stack firmwareとm5stack-pc-bridgeが共有する実装。
+//! M5Stack firmware、m5stack-pc-bridge、Worker が共有する通信規則。
 //!
 //! 「両側で同一でなければ壊れる」ものをここへ置く。canonical文字列は片方だけ
 //! 変えると署名が一致しなくなるため、実装を1箇所にまとめる。
@@ -13,6 +13,17 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 pub type SigningError = hmac::digest::InvalidLength;
+
+pub const HEADER_TIMESTAMP: &str = "X-Timestamp";
+pub const HEADER_NONCE: &str = "X-Nonce";
+pub const HEADER_SIGNATURE: &str = "X-Signature";
+
+pub const MANIFEST_PATH: &str = "/firmware/manifest";
+pub const FIRMWARE_PATH: &str = "/firmware";
+
+/// `GET /status` は無認証で返すのは固定値だけ。**稼働時間などの環境情報を載せるなら
+/// 認証付きの別エンドポイントが要る。**
+pub const BRIDGE_STATUS_PATH: &str = "/status";
 
 pub fn body_sha256_hex(body: &[u8]) -> String {
     hex::encode(Sha256::digest(body))
@@ -33,6 +44,18 @@ pub fn canonical_string(
         nonce,
         body_sha256_hex(body)
     )
+}
+
+pub fn is_nonce_syntax_ok(nonce: &str) -> bool {
+    (1..=64).contains(&nonce.len())
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// i64の両端でも差が反転しないよう、符号なしの絶対差で比べる。
+pub fn within_skew(now: i64, timestamp: i64, allowed: i64) -> bool {
+    now.abs_diff(timestamp) <= allowed.max(0).unsigned_abs()
 }
 
 /// M5Stack firmware側(署名する側)が使う。
@@ -348,12 +371,19 @@ mod test_support {
 
 #[cfg(test)]
 mod request_binding_tests {
-    use super::{canonical_string, test_support::sign_request, verify_signature};
+    use super::{
+        BRIDGE_STATUS_PATH, canonical_string, test_support::sign_request, verify_signature,
+    };
 
     const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
     const TIMESTAMP: i64 = 1_700_000_000;
     const NONCE: &str = "binding-nonce";
     const BODY: &[u8] = br#"{"confirm":true}"#;
+
+    #[test]
+    fn status_path_is_slash_status() {
+        assert_eq!(BRIDGE_STATUS_PATH, "/status");
+    }
 
     #[test]
     fn canonical_string_binds_path() {

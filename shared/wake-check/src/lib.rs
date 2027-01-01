@@ -37,11 +37,8 @@ impl WakeWatch {
     /// 再指示時の期限更新(開始時刻の置き換え)は呼び出し側が行うため、ここでは待機継続を返す。
     /// 戻り値は(次の状態, 待機を開始したか)。
     pub const fn begin(self, pc_online: bool) -> (Self, bool) {
-        if pc_online {
-            (Self { waiting: false }, false)
-        } else {
-            (Self { waiting: true }, true)
-        }
+        let waiting = !pc_online;
+        (Self { waiting }, waiting)
     }
 
     /// STATUS確認周期ごとの更新。`elapsed_secs` は指示からの経過秒(単調時計由来)。
@@ -114,35 +111,14 @@ impl SleepWatch {
     /// - `Suppressing` + online は `Idle` に戻し、そのpoll自体は抑止しない。
     /// - `Armed` のまま上限を超えたら `Idle` に戻す。
     pub const fn poll(self, pc_online: bool) -> (Self, bool) {
-        match self.phase {
-            SleepPhase::Idle => (self, false),
-            SleepPhase::Armed { polls } => {
-                if !pc_online {
-                    (
-                        Self {
-                            phase: SleepPhase::Suppressing,
-                        },
-                        true,
-                    )
-                } else if polls + 1 >= SLEEP_ARM_MAX_POLLS {
-                    (Self::idle(), false)
-                } else {
-                    (
-                        Self {
-                            phase: SleepPhase::Armed { polls: polls + 1 },
-                        },
-                        false,
-                    )
-                }
+        let phase = match (self.phase, pc_online) {
+            (SleepPhase::Armed { .. } | SleepPhase::Suppressing, false) => SleepPhase::Suppressing,
+            (SleepPhase::Armed { polls }, true) if polls + 1 < SLEEP_ARM_MAX_POLLS => {
+                SleepPhase::Armed { polls: polls + 1 }
             }
-            SleepPhase::Suppressing => {
-                if pc_online {
-                    (Self::idle(), false)
-                } else {
-                    (self, true)
-                }
-            }
-        }
+            _ => SleepPhase::Idle,
+        };
+        (Self { phase }, matches!(phase, SleepPhase::Suppressing))
     }
 }
 /// 起動指示を受け付けたときの応答文(日本語)。用語は `docs/glossary.md` が正本。

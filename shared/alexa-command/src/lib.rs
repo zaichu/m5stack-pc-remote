@@ -20,16 +20,10 @@ impl AlexaCommand {
     }
 
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "wake" => Some(Self::Wake),
-            "shutdown" => Some(Self::Shutdown),
-            "reboot" => Some(Self::Reboot),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|command| command.as_str() == s)
     }
 }
 
-pub const PUT_METHOD: &str = "POST";
 pub const PUT_PATH: &str = "/command";
 pub const WS_METHOD: &str = "GET";
 pub const WS_PATH: &str = "/ws";
@@ -63,19 +57,17 @@ pub fn parse_push_message(body: &[u8]) -> Option<PendingCommand> {
     if body.len() > PUSH_MAX_BYTES {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let command = match value.get("command") {
-        Some(serde_json::Value::String(s)) => AlexaCommand::parse(s)?,
-        _ => return None,
-    };
-    let created_at = match value.get("created_at") {
-        Some(serde_json::Value::Number(n)) => n.as_i64()?,
-        _ => return None,
-    };
-    Some(PendingCommand {
-        command,
-        created_at,
-    })
+    let value = serde_json::from_slice(body).ok()?;
+    PendingCommand::from_value(&value)
+}
+
+impl PendingCommand {
+    pub fn from_value(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            command: AlexaCommand::parse(value.get("command")?.as_str()?)?,
+            created_at: value.get("created_at")?.as_i64()?,
+        })
+    }
 }
 
 pub const fn command_is_fresh(created_at: i64, now: i64) -> bool {
@@ -91,15 +83,11 @@ pub fn should_execute(
 }
 
 pub const fn next_reconnect_delay_secs(current_secs: u64) -> u64 {
-    if current_secs >= WS_RECONNECT_MAX_SECS {
+    let doubled = current_secs.saturating_mul(2);
+    if doubled > WS_RECONNECT_MAX_SECS {
         WS_RECONNECT_MAX_SECS
     } else {
-        let doubled = current_secs.saturating_mul(2);
-        if doubled > WS_RECONNECT_MAX_SECS {
-            WS_RECONNECT_MAX_SECS
-        } else {
-            doubled
-        }
+        doubled
     }
 }
 

@@ -49,8 +49,6 @@ pub trait PowerActionLabel {
     /// ボタンや「PCを{}しますか？」の確認文に入る短い動作名。
     /// 確認文自体に「PCを」が付くため、ここでは対象を付けない。
     fn label_ja(self) -> &'static str;
-    /// 結果文に入る対象付きの操作名。「PCの再起動」「PCのシャットダウン」。
-    fn subject_label_ja(self) -> &'static str;
 }
 
 impl PowerActionLabel for PowerAction {
@@ -61,37 +59,29 @@ impl PowerActionLabel for PowerAction {
             Self::Sleep => "スリープ",
         }
     }
-
-    fn subject_label_ja(self) -> &'static str {
-        match self {
-            Self::Reboot => "PCの再起動",
-            Self::Shutdown => "PCのシャットダウン",
-            Self::Sleep => "PCのスリープ",
-        }
-    }
 }
 
 /// 電源操作の結果文。Telegram応答と本体パネル操作の通知で同じ文言を使うため、
 /// ここ1箇所で組み立てる(両箇所にコピーしない)。
 pub fn accepted_text(action: PowerAction) -> String {
-    format!("{}を受け付けました。", action.subject_label_ja())
+    format!("PCの{}を受け付けました。", action.label_ja())
 }
 
 pub fn dry_run_text(action: PowerAction) -> String {
     format!(
-        "テストモードのため、{}は実行していません。",
-        action.subject_label_ja()
+        "テストモードのため、PCの{}は実行していません。",
+        action.label_ja()
     )
 }
 
 /// 電源操作の結果文(bridgeが非2xxで拒否)。`accepted_text` と同じく共通化する。
 pub fn rejected_text(action: PowerAction, code: u16) -> String {
-    format!("{}が拒否されました。({code})", action.subject_label_ja())
+    format!("PCの{}が拒否されました。({code})", action.label_ja())
 }
 
 /// 電源操作の結果文(送信失敗)。`accepted_text` と同じく共通化する。
 pub fn failed_text(action: PowerAction) -> String {
-    format!("{}に失敗しました。", action.subject_label_ja())
+    format!("PCの{}に失敗しました。", action.label_ja())
 }
 
 /// Unix時刻(秒)。NTP未同期ならエラーにする。OTAの署名付きGETでも使う。
@@ -112,11 +102,6 @@ pub(crate) fn nonce() -> String {
     let uptime = unsafe { esp_idf_sys::esp_timer_get_time() };
     format!("{random:x}-{uptime:x}")
 }
-
-/// 署名ヘッダの名前。wire protocolのためPOST(電源操作)とGET(OTA)で共有する。
-pub(crate) const HEADER_TIMESTAMP: &str = "X-Timestamp";
-pub(crate) const HEADER_NONCE: &str = "X-Nonce";
-pub(crate) const HEADER_SIGNATURE: &str = "X-Signature";
 
 /// HMAC署名だけを作る。時刻とnonceの取得は呼び出し側が行い、POSTとGETの
 /// 両方から使うことでcanonical文字列の組み立てを1か所にする。
@@ -189,9 +174,9 @@ fn post_command(
     let headers = [
         ("Content-Type", "application/json"),
         ("Content-Length", content_length.as_str()),
-        (HEADER_TIMESTAMP, timestamp_text.as_str()),
-        (HEADER_NONCE, request_nonce.as_str()),
-        (HEADER_SIGNATURE, signature.as_str()),
+        (pc_remote_signing::HEADER_TIMESTAMP, timestamp_text.as_str()),
+        (pc_remote_signing::HEADER_NONCE, request_nonce.as_str()),
+        (pc_remote_signing::HEADER_SIGNATURE, signature.as_str()),
     ];
 
     let mut request = client.request(Method::Post, &url, &headers)?;
@@ -219,7 +204,7 @@ pub fn check_bridge_online(config: &AppConfig, pc_ip_address: &str) -> bool {
     let url = format!(
         "http://{pc_ip_address}:{}{}",
         config.bridge_port,
-        online_state::BRIDGE_STATUS_PATH
+        pc_remote_signing::BRIDGE_STATUS_PATH
     );
 
     let result: Result<bool, Box<dyn Error>> = (|| {

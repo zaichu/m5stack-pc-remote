@@ -23,17 +23,12 @@ use esp_idf_svc::http::client::{Configuration as HttpConfiguration, EspHttpConne
 use esp_idf_svc::ota::EspOta;
 
 use pc_remote_signing::{
-    BootChecks, OtaImageError, OtaManifest, OtaManifestError, StreamingSha256, parse_manifest_json,
-    verify_manifest, verify_ota_image,
+    BootChecks, FIRMWARE_PATH, MANIFEST_PATH, OtaImageError, OtaManifest, OtaManifestError,
+    StreamingSha256, parse_manifest_json, verify_manifest, verify_ota_image,
 };
 
 use crate::app_config::AppConfig;
 use crate::bridge_client;
-
-/// 署名付きリクエスト対象のパス。wire protocol上は `pc-remote-signing` の
-/// canonical文字列へ入るため、bridge側 (`server.rs`) と一致させること。
-pub const MANIFEST_PATH: &str = "/firmware/manifest";
-pub const FIRMWARE_PATH: &str = "/firmware";
 
 /// ストリーミング書き込みの1回分。選定根拠はmodule冒頭の「メモリ」を参照。
 pub const OTA_CHUNK_SIZE: usize = 1024;
@@ -346,9 +341,9 @@ fn with_signed_get<T>(
 
     let timestamp_text = timestamp.to_string();
     let headers = [
-        (bridge_client::HEADER_TIMESTAMP, timestamp_text.as_str()),
-        (bridge_client::HEADER_NONCE, request_nonce.as_str()),
-        (bridge_client::HEADER_SIGNATURE, signature.as_str()),
+        (pc_remote_signing::HEADER_TIMESTAMP, timestamp_text.as_str()),
+        (pc_remote_signing::HEADER_NONCE, request_nonce.as_str()),
+        (pc_remote_signing::HEADER_SIGNATURE, signature.as_str()),
     ];
     let request = client
         .request(Method::Get, &url, &headers)

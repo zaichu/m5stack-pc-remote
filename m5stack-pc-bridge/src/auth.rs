@@ -37,7 +37,6 @@ pub struct NonceStore {
 }
 
 impl NonceStore {
-    const MAX_NONCE_LEN: usize = 64;
     const MAX_ENTRIES: usize = 10_000;
 
     pub fn insert_once(
@@ -53,27 +52,15 @@ impl NonceStore {
         if self.seen.len().is_multiple_of(100) || self.seen.len() >= Self::MAX_ENTRIES {
             self.evict_expired(now.unix_timestamp(), ttl_seconds);
         }
-        if nonce.is_empty()
-            || nonce.len() > Self::MAX_NONCE_LEN
-            || !nonce
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-            || self.seen.len() >= Self::MAX_ENTRIES
-        {
+        if !pc_remote_signing::is_nonce_syntax_ok(nonce) || self.seen.len() >= Self::MAX_ENTRIES {
             return false;
         }
         self.seen.insert(nonce.to_owned(), timestamp).is_none()
     }
 
     fn evict_expired(&self, now: i64, ttl_seconds: i64) {
-        // i64::abs_diff はu64を返しオーバーフローし得ないため使う。
-        // 以前は `saturating_sub(...).abs()` だったが、timestampに極端な値
-        // (例: i64::MAX)が入ると差がi64::MINへ飽和し、release buildでは
-        // `.abs()` がオーバーフローチェック無効でi64::MIN(負値)のまま返り、
-        // 「期限切れ」判定が意図せず反転する余地があった。
-        let ttl_seconds = ttl_seconds.max(0).unsigned_abs();
         self.seen
-            .retain(|_, timestamp| now.abs_diff(*timestamp) <= ttl_seconds);
+            .retain(|_, timestamp| pc_remote_signing::within_skew(now, *timestamp, ttl_seconds));
     }
 }
 
@@ -92,13 +79,8 @@ pub fn verify_request(
     signature_hex: &str,
     now: OffsetDateTime,
 ) -> Result<(), AuthError> {
-    // i64::abs_diff はu64を返しオーバーフローし得ない。以前の
-    // `saturating_sub(...).abs()` は、攻撃者が送るX-Timestampへ極端な値
-    // (例: i64::MAX)を入れると差がi64::MINへ飽和し、release buildでは
-    // `.abs()` がオーバーフローチェック無効でi64::MIN(負値)のまま返るため、
-    // `skew > allowed_skew_seconds` が常に偽になりチェックを迂回できた。
-    let skew = now.unix_timestamp().abs_diff(timestamp);
-    if skew > config.allowed_skew_seconds.max(0).unsigned_abs() {
+    if !pc_remote_signing::within_skew(now.unix_timestamp(), timestamp, config.allowed_skew_seconds)
+    {
         return Err(AuthError::TimestampSkew);
     }
 
