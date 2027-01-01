@@ -367,8 +367,10 @@ mod tests {
             parse_alexa_request(br#"{"version":"1.0"}"#),
             Err(AlexaParseError::UnknownShape)
         );
+        let empty_type =
+            br#"{"request":{"type":"","requestId":"id","timestamp":"2026-12-12T00:00:00Z"}}"#;
         assert_eq!(
-            parse_alexa_request(br#"{"request":{"type":""}}"#),
+            parse_alexa_request(empty_type),
             Err(AlexaParseError::UnknownShape)
         );
     }
@@ -377,10 +379,7 @@ mod tests {
     fn parse_leaf_pem_reads_first_certificate_block() {
         let params =
             rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]).unwrap();
-        let pem = params
-            .self_signed(&RsaTestSigner::generate())
-            .unwrap()
-            .pem();
+        let pem = params.self_signed(&*SIGNER).unwrap().pem();
         assert!(parse_leaf_pem(&pem).is_some());
         assert_eq!(parse_leaf_pem("not pem"), None);
         assert_eq!(parse_leaf_pem(""), None);
@@ -395,29 +394,22 @@ mod tests {
         assert_eq!(decode_alexa_signature("!!!"), None);
     }
 
-    fn rsa_test_key() -> rsa::PrivateKey {
-        rsa::PrivateKey::new(&mut rand::rngs::SysRng, 1024).unwrap()
-    }
-
-    fn rsa_test_public_der(private: &rsa::PrivateKey) -> Vec<u8> {
-        rsa::pkcs1::EncodeRsaPublicKey::to_pkcs1_der(&private.to_public_key())
-            .unwrap()
-            .as_bytes()
-            .to_vec()
-    }
-
     struct RsaTestSigner {
         key: rsa::PrivateKey,
         public_der: Vec<u8>,
     }
 
-    impl RsaTestSigner {
-        fn generate() -> Self {
-            let key = rsa_test_key();
-            let public_der = rsa_test_public_der(&key);
-            Self { key, public_der }
-        }
-    }
+    static SIGNER: std::sync::LazyLock<RsaTestSigner> = std::sync::LazyLock::new(|| {
+        use rsa::pkcs1::EncodeRsaPublicKey;
+        let key = rsa::PrivateKey::new(&mut rand::rngs::SysRng, 1024).unwrap();
+        let public_der = key
+            .to_public_key()
+            .to_pkcs1_der()
+            .unwrap()
+            .as_bytes()
+            .to_vec();
+        RsaTestSigner { key, public_der }
+    });
 
     impl rcgen::PublicKeyData for RsaTestSigner {
         fn der_bytes(&self) -> &[u8] {
@@ -439,43 +431,32 @@ mod tests {
 
     fn rsa_test_cert(sans: Vec<String>) -> Vec<u8> {
         let params = rcgen::CertificateParams::new(sans).unwrap();
-        let cert = params.self_signed(&RsaTestSigner::generate()).unwrap();
+        let cert = params.self_signed(&*SIGNER).unwrap();
         cert.der().to_vec()
     }
 
     #[test]
     fn alexa_signature_verifies_rsa_sha256_over_body() {
-        let private = rsa_test_key();
-        let public_der = rsa_test_public_der(&private);
+        let public_der = &SIGNER.public_der;
         let body = br#"{"version":"1.0"}"#;
-        let signature = private.pkcs1v15_sign::<sha2::Sha256>(body).unwrap();
-        assert!(verify_alexa_signature(
-            &public_der,
-            body,
-            signature.as_ref()
-        ));
+        let signature = SIGNER.key.pkcs1v15_sign::<sha2::Sha256>(body).unwrap();
+        assert!(verify_alexa_signature(public_der, body, signature.as_ref()));
         assert!(!verify_alexa_signature(
-            &public_der,
+            public_der,
             b"tampered",
             signature.as_ref()
         ));
-        assert!(!verify_alexa_signature(&public_der, body, b"bogus"));
+        assert!(!verify_alexa_signature(public_der, body, b"bogus"));
         assert!(!verify_alexa_signature(b"bogus", body, signature.as_ref()));
     }
 
     #[test]
     fn leaf_cert_check_accepts_fresh_rsa_cert_with_san() {
-        let private = rsa_test_key();
-        let public_der = rsa_test_public_der(&private);
-        let params = rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]);
-        let params = params.unwrap();
-        let signer = RsaTestSigner {
-            key: private,
-            public_der: public_der.clone(),
-        };
-        let cert = params.self_signed(&signer).unwrap();
-        let der = cert.der().to_vec();
-        assert_eq!(leaf_cert_rsa_public_key(&der, TIMESTAMP), Some(public_der));
+        let der = rsa_test_cert(vec!["echo-api.amazon.com".to_string()]);
+        assert_eq!(
+            leaf_cert_rsa_public_key(&der, TIMESTAMP).as_ref(),
+            Some(&SIGNER.public_der)
+        );
         assert_eq!(leaf_cert_rsa_public_key(b"bogus", TIMESTAMP), None);
         let bare = rsa_test_cert(Vec::new());
         assert_eq!(leaf_cert_rsa_public_key(&bare, TIMESTAMP), None);
@@ -485,16 +466,10 @@ mod tests {
 
     #[test]
     fn leaf_cert_check_rejects_expired_cert() {
-        let private = rsa_test_key();
-        let public_der = rsa_test_public_der(&private);
         let mut params =
             rcgen::CertificateParams::new(vec!["echo-api.amazon.com".to_string()]).unwrap();
         params.not_after = time::OffsetDateTime::from_unix_timestamp(1_000_000).unwrap();
-        let signer = RsaTestSigner {
-            key: private,
-            public_der,
-        };
-        let cert = params.self_signed(&signer).unwrap();
+        let cert = params.self_signed(&*SIGNER).unwrap();
         let der = cert.der().to_vec();
         assert_eq!(leaf_cert_rsa_public_key(&der, TIMESTAMP), None);
     }
