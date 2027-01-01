@@ -9,10 +9,6 @@ pub fn is_configured(config: &AppConfig) -> bool {
     !config.alexa_worker_url.trim().is_empty()
 }
 
-pub fn build_ws_url(base: &str, timestamp: i64, nonce: &str, signature: &str) -> Option<String> {
-    alexa_command::ws_url(base, timestamp, nonce, signature)
-}
-
 #[cfg(target_os = "espidf")]
 pub fn run(shared: &Shared) {
     let mut delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
@@ -22,17 +18,11 @@ pub fn run(shared: &Shared) {
             continue;
         }
         match connect_and_serve(shared) {
-            Ok(()) => {
-                delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS;
-                std::thread::sleep(Duration::from_secs(delay_secs));
-                delay_secs = alexa_command::next_reconnect_delay_secs(delay_secs);
-            }
-            Err(e) => {
-                println!("alexa ws error: {e}");
-                std::thread::sleep(Duration::from_secs(delay_secs));
-                delay_secs = alexa_command::next_reconnect_delay_secs(delay_secs);
-            }
+            Ok(()) => delay_secs = alexa_command::WS_RECONNECT_INITIAL_SECS,
+            Err(e) => println!("alexa ws error: {e}"),
         }
+        std::thread::sleep(Duration::from_secs(delay_secs));
+        delay_secs = alexa_command::next_reconnect_delay_secs(delay_secs);
     }
 }
 
@@ -59,7 +49,7 @@ fn connect_and_serve(shared: &Shared) -> Result<(), Box<dyn std::error::Error>> 
         &nonce,
         b"",
     )?;
-    let url = build_ws_url(
+    let url = alexa_command::ws_url(
         &shared.config.alexa_worker_url,
         timestamp.cast_signed(),
         &nonce,

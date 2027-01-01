@@ -73,12 +73,6 @@ mod tests {
     }
 }
 
-/// bridgeの `GET /status` 応答の解釈(Issue #183)。`agent_online` の形は
-/// wire protocolのためここが正本。
-/// `GET /status` は無認証で返すのは固定値だけ。**稼働時間などの環境情報を載せるなら
-/// 認証付きの別エンドポイントが要る。**
-pub const BRIDGE_STATUS_PATH: &str = "/status";
-
 pub fn bridge_response_accepted(status: u16) -> bool {
     (200..300).contains(&status)
 }
@@ -271,7 +265,7 @@ pub fn status_message_html(
 
 #[cfg(test)]
 mod bridge_status_tests {
-    use super::{BRIDGE_STATUS_PATH, bridge_response_accepted, bridge_status_online};
+    use super::{bridge_response_accepted, bridge_status_online};
 
     #[test]
     fn command_requires_an_explicit_mode() {
@@ -291,13 +285,6 @@ mod bridge_status_tests {
         assert!(bridge_response_accepted(200));
         assert!(bridge_response_accepted(299));
         assert!(!bridge_response_accepted(300));
-    }
-
-    #[test]
-    fn status_path_is_slash_status() {
-        // bridge側(`server.rs`)のrouteと一致させること。署名対象ではないため
-        // 変えても署名の互換性には影響しないが、確認先がずれる。
-        assert_eq!(BRIDGE_STATUS_PATH, "/status");
     }
 
     #[test]
@@ -361,6 +348,10 @@ mod status_text_tests {
         let chat = json!({"type":"private","id":42});
         assert_eq!(telegram_private_chat_id(42, &chat), Some(42));
         assert_eq!(telegram_private_chat_id(43, &chat), None);
+        for id in [0, -1] {
+            let chat = json!({"type":"private","id":id});
+            assert_eq!(telegram_private_chat_id(id, &chat), None);
+        }
         for other in [
             json!({"type":"group","id":42}),
             json!({"type":"supergroup","id":-42}),

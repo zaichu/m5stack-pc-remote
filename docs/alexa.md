@@ -162,8 +162,7 @@ M5Stack の WebSocket 受け取り(#315)はこの仕様に従います。
   無料プランで使える SQLite 版(`new_sqlite_classes`、migration `v1`)です。
   Hibernation 中の待ち時間は課金・上限の対象になりません。
 - M5Stack の WebSocket は
-  `alexa_worker_url` を `https://` から `wss://` へ読み替えた `/ws` に張ります。
-  `https://` 以外は無効です。
+  `alexa_worker_url` の `https://` を `wss://` に読み替え、`wss://` はそのまま使い、末尾に `/ws` を付けます。
   firmware の `alexa_worker_url` に Worker の URL を入れ、
   署名の鍵は `bridge_shared_secret` をそのまま使います。`alexa_worker_url` が空なら
   WebSocket は無効です。接続に成功した期間があったら待ち時間は 5 秒に戻し、

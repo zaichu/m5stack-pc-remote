@@ -447,17 +447,13 @@ impl Client {
         }
         let nonce = self.issue_confirmation(PendingKind::Power(action));
 
-        let confirm_command = match action {
-            PowerAction::Reboot => "/confirm_reboot",
-            PowerAction::Shutdown => "/confirm_shutdown",
-            PowerAction::Sleep => "/confirm_sleep",
-        };
+        let slug = action.slug();
         let text = format!(
-            "PCを{}しますか？\nボタンを押すと実行します。\n手入力する場合: {confirm_command} {nonce}",
+            "PCを{}しますか？\nボタンを押すと実行します。\n手入力する場合: /confirm_{slug} {nonce}",
             action.label_ja()
         );
-        let confirm_data = format!("confirm:{}:{nonce}", action.slug());
-        let cancel_data = format!("cancel:{}:{nonce}", action.slug());
+        let confirm_data = format!("confirm:{slug}:{nonce}");
+        let cancel_data = format!("cancel:{slug}:{nonce}");
         self.api.send_message_with_confirm_buttons(
             chat_id,
             &text,
@@ -663,7 +659,7 @@ impl Client {
                     .as_i64()
                     .unwrap_or_default();
                 const RETRY: &str = "状態を更新できませんでした。/status で再取得してください。";
-                if chat_id == 0 || message_id == 0 {
+                if message_id == 0 {
                     self.api.answer_callback_query(id, RETRY);
                     return;
                 }
@@ -684,9 +680,7 @@ impl Client {
             }
             StatusAction::Wake => {
                 self.api.answer_callback_query(id, "PCの起動を指示します");
-                if chat_id != 0 {
-                    self.do_wake(chat_id);
-                }
+                self.do_wake(chat_id);
             }
             StatusAction::Reboot | StatusAction::Shutdown => {
                 let power = if matches!(action, StatusAction::Reboot) {
@@ -695,9 +689,7 @@ impl Client {
                     PowerAction::Shutdown
                 };
                 self.api.answer_callback_query(id, power.label_ja());
-                if chat_id != 0 {
-                    self.request_confirmation(chat_id, power);
-                }
+                self.request_confirmation(chat_id, power);
             }
         }
     }
@@ -710,10 +702,7 @@ impl Client {
             "操作のロックを解除しました"
         };
         self.api.answer_callback_query(id, reply);
-        if chat_id != 0 {
-            // 切り替え後の状態でメニューを出し直す。
-            self.send_settings_menu(chat_id);
-        }
+        self.send_settings_menu(chat_id);
     }
 
     fn handle_callback_query(&mut self, callback: &Value) {
@@ -771,9 +760,7 @@ impl Client {
             } => (confirm, target, nonce),
             Callback::EditSetting(kind) => {
                 self.api.answer_callback_query(&id, kind.label_ja());
-                if chat_id != 0 {
-                    self.start_setting_input(chat_id, kind);
-                }
+                self.start_setting_input(chat_id, kind);
                 return;
             }
             Callback::Status(action) => {
@@ -791,40 +778,29 @@ impl Client {
         let valid = self.consume_pending(target, &nonce);
 
         if !confirm {
-            let answer_text = if valid.is_some() {
-                "キャンセルしました"
-            } else {
-                "処理済みです"
+            let (answer, reply) = match valid {
+                Some(kind) => (
+                    "キャンセルしました",
+                    format!("{}をキャンセルしました。", kind.label_ja()),
+                ),
+                None => (
+                    "処理済みです",
+                    "有効な確認がありません。期限切れ、使用済み、またはnonce不一致です。"
+                        .to_string(),
+                ),
             };
-            let reply = match &valid {
-                Some(kind) => format!("{}をキャンセルしました。", kind.label_ja()),
-                None => "有効な確認がありません。期限切れ、使用済み、またはnonce不一致です。"
-                    .to_string(),
-            };
-            // Issue #163 a0: answerとsendを1ハンドルで連続送信する。
-            if chat_id != 0 {
-                self.api
-                    .answer_callback_query_and_send(&id, answer_text, chat_id, &reply);
-            } else {
-                self.api.answer_callback_query(&id, answer_text);
-            }
+            self.api
+                .answer_callback_query_and_send(&id, answer, chat_id, &reply);
             return;
         }
 
         let Some(kind) = valid else {
-            // Issue #163 a0: answerとsendを1ハンドルで連続送信する。
-            if chat_id != 0 {
-                self.api.answer_callback_query_and_send(
-                    &id,
-                    "期限切れまたは処理済みです",
-                    chat_id,
-                    "有効な確認がありません。期限切れ、使用済み、またはnonce不一致です。\
-                      \nもう一度実行してください。",
-                );
-            } else {
-                self.api
-                    .answer_callback_query(&id, "期限切れまたは処理済みです");
-            }
+            self.api.answer_callback_query_and_send(
+                &id,
+                "期限切れまたは処理済みです",
+                chat_id,
+                "有効な確認がありません。期限切れ、使用済み、またはnonce不一致です。\nもう一度実行してください。",
+            );
             return;
         };
 
@@ -841,14 +817,8 @@ impl Client {
                 return;
             }
         };
-        // Issue #163 a0: answerとsendを1ハンドルで連続送信する。
-        // OTAはrebootを伴うため対象外で、上でanswer後に別経路へ渡している。
-        if chat_id != 0 {
-            self.api
-                .answer_callback_query_and_send(&id, &result, chat_id, &result);
-        } else {
-            self.api.answer_callback_query(&id, &result);
-        }
+        self.api
+            .answer_callback_query_and_send(&id, &result, chat_id, &result);
     }
 
     fn handle_message(&mut self, message: &Value) {

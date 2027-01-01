@@ -1,6 +1,7 @@
 use alexa_command::{
     AlexaCommand, PUSH_DO_NAME, WS_ALLOWED_SKEW_SECS, WS_METHOD, WS_PATH, bearer_matches,
 };
+pub use pc_remote_signing::is_nonce_syntax_ok;
 
 pub const DO_BINDING: &str = "PUSH_DO";
 pub const PUSH_PATH: &str = "/push";
@@ -54,13 +55,9 @@ pub fn is_ws_auth_valid(
     signature_hex: &str,
     now: i64,
 ) -> bool {
-    if now.abs_diff(timestamp) > WS_ALLOWED_SKEW_SECS.max(0).unsigned_abs() {
-        return false;
-    }
-    if !is_nonce_syntax_ok(nonce) {
-        return false;
-    }
-    verify_ws_signature(secret, timestamp, nonce, signature_hex)
+    pc_remote_signing::within_skew(now, timestamp, WS_ALLOWED_SKEW_SECS)
+        && is_nonce_syntax_ok(nonce)
+        && verify_ws_signature(secret, timestamp, nonce, signature_hex)
 }
 
 pub fn push_message(command: AlexaCommand, created_at: i64, now: i64) -> Option<String> {
@@ -120,13 +117,4 @@ pub fn is_bearer_authorized(header_value: &str, secret: &str) -> bool {
         Some(token) => bearer_matches(token, secret),
         None => false,
     }
-}
-
-pub fn is_nonce_syntax_ok(nonce: &str) -> bool {
-    let bytes = nonce.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 64
-        && bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_' || *b == b'.')
 }
